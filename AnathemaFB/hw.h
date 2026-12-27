@@ -11,7 +11,9 @@
 
 #define FB_LOG(fmt, ...) IOLog("AnathemaFB: " fmt "\n", ##__VA_ARGS__)
 
-enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio };
+// kFBIntelGen12 appended last on purpose: keep the earlier values stable. It covers Gen12+ display (Xe-LPG /
+// display v14, Meteor Lake and Arrow Lake): we adopt the firmware's running plane read-only and never reprogram it.
+enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBIntelGen12 };
 
 // a display mode: the timing the link runs at, plus the source size scanned out of memory. For a scaled mode
 // (src smaller than active) the pipe's panel fitter / scaler stretches the source to the native timing.
@@ -75,6 +77,13 @@ struct FBHW {
 	uint32_t curGGTT;              // graphics address of the buffer
 	bool curVisible;
 
+	// Gen12 display pipe: a system-RAM scanout buffer the firmware's plane is pointed at through the GGTT, so the
+	// accelerator family can wire it (the GMADR aperture is a physical range it cannot). The firmware's GGTT entries
+	// for the surface range are saved and put back on stop.
+	IOBufferMemoryDescriptor *scanoutBuf;
+	uint64_t *scanoutSavedPTE;
+	uint32_t scanoutPages;
+
 	uint32_t flags;                // anfb boot-arg bits
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
 	void *vhead;                   // virtio: this output's state
@@ -135,6 +144,7 @@ FBKind intelKind(uint16_t did);
 bool intelProbe(FBHW *h);          // reads what the firmware left running; false = leave it to IONDRV
 bool intelStart(FBHW *h);          // EDID, mode list, cursor buffer
 bool intelSetMode(FBHW *h, uint32_t idx);
+IOMemoryDescriptor *intelScanoutRAM(FBHW *h);   // Gen12: RAM scanout the pipe can wire (nullptr otherwise); retained on first call
 bool intelCursorImage(FBHW *h, const uint32_t *argb64x64);
 void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible);
 void intelStop(FBHW *h);

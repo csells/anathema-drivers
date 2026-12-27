@@ -173,10 +173,15 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 			// entry with nonzero max height/width, and CoreDisplay calls the capabilities MALFORMED (0x2004,
 			// missing key) without it. Entry: flags @0, activation/deactivation latency floats @4/@8,
 			// max height @0xc, max width @0x10, AGDC pixel format @0x14.
+			// The max must cover WindowServer's backing surface, not just the panel: on Lynx's 3840x2400 panel it
+			// asks for an 8192x4320 backing (Retina/scaled), and a 4096 cap made IOAccelSurface::set_shape_backing_
+			// length_ext reject it ("bounds width or height invalid, w=8192 h=4320") in the step5 boot, so the
+			// desktop never composited. 16384 is Gen12's real 2D surface limit and a capability ceiling only (the
+			// buffer WindowServer actually allocates is its own size), so it is safe above every mode this panel uses.
 			uint8_t *ib = o + 0xc;
 			*(uint32_t *)(ib + 0x0) = 1;
-			*(uint32_t *)(ib + 0xc) = 4096;
-			*(uint32_t *)(ib + 0x10) = 4096;
+			*(uint32_t *)(ib + 0xc) = 16384;
+			*(uint32_t *)(ib + 0x10) = 16384;
 			*(uint32_t *)(ib + 0x14) = 0x1;
 		}
 		static int logged;

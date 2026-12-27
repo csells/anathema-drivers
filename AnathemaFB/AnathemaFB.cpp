@@ -68,7 +68,14 @@ class AnathemaFB : public IOFramebuffer {
 	// WindowServer's accelerated/unaccelerated state ('wsrv') is accepted where AnathemaGA offers the Metal layer on this
 	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
 	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
-	bool metalOn() const { return hw.kind == kFBVirtio && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
+	// True once AnathemaGA has Metal up and has set the "AnathemaMetal" mark on our PCI device. That mark is the real
+	// gate; it is set (AnathemaGA::ga_start) only when the accelerator attached and composites, which on a Gen12 panel
+	// happens only when this framebuffer owns the display (it set AnathemaFBScanout). Was restricted to kFBVirtio from
+	// when compositing worked only on virtio-gpu; the Intel Gen12 takeover path composites the same way, so it must be
+	// included here too — otherwise setAttribute(kIOWindowServerActive) leaves WindowServer on the CPU path (software
+	// desktop) and announceMode returns NotPermitted, both seen on Lynx's 7d55. virtio-only side effects elsewhere
+	// (newUserClient, the pipe-release on leaving accelerated) stay guarded by their own hw.kind == kFBVirtio checks.
+	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelGen12) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
@@ -245,6 +252,14 @@ bool AnathemaFB::start(IOService *provider)
 	}
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
 	setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);
+	// Gen12 (Intel Xe-LPG): mark the PCI device so AnathemaGA attaches its display pipe to this GPU only when we are
+	// actually driving the panel (mirrors the AnathemaHeads gate the NVIDIA path uses — without it GA could offer pipes
+	// on a 7d55 that IONDRV is driving, and CoreDisplay would find no scanout and dark-screen). registerService re-runs
+	// matching so GA picks the device up now that the property exists.
+	if (hw.kind == kFBIntelGen12) {
+		provider->setProperty("AnathemaFBScanout", kOSBooleanTrue);
+		provider->registerService();
+	}
 	if (hw.kind == kFBVirtio && hw.head == 0) startHeads(provider);
 	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
@@ -785,7 +800,11 @@ IOReturn AnathemaFB::opHostVisible(IOService *s, uint64_t *base, uint64_t *len)
 IOReturn AnathemaFB::opScanoutMemory(IOService *s, IOMemoryDescriptor **out)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
-	IOMemoryDescriptor *md = fb && fb->hw.kind == kFBVirtio ? virtioScanoutMemory(&fb->hw) : nullptr;
+	IOMemoryDescriptor *md = nullptr;
+	if (fb) {
+		if (fb->hw.kind == kFBVirtio) md = virtioScanoutMemory(&fb->hw);
+		else if (fb->hw.kind == kFBIntelGen12) md = intelScanoutRAM(&fb->hw);   // RAM behind the GGTT, wireable
+	}
 	if (!md || !out) return kIOReturnUnsupported;
 	md->retain();
 	*out = md;

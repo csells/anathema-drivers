@@ -329,7 +329,11 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		IOLog("anathema-ga: NVIDIA %08x is not an AnathemaNouveau card: no accelerator from us\n", pciID);
 		return false;
 	}
-	const bool path = virtio || nouveau;
+	// Intel Xe-LPG (Meteor Lake / Arrow Lake, device 0x7dxx): a display-path GPU like virtio-gpu, with AnathemaFB
+	// (Gen12) providing the AnaScanout pipe. We only get here when AnathemaFB has marked the device (AnathemaFBScanout,
+	// the Info.plist IOPropertyExistsMatch gate), so a 7d55 left to IONDRV never reaches this accelerator.
+	const bool intel = (pciID & 0xffff) == 0x8086 && ((pciID >> 16) & 0xff00) == 0x7d00;
+	const bool path = virtio || nouveau || intel;
 	uint32_t anametal = 0, anaiop = 0, anvgpu3d = 0;
 	const bool hasMetal = PE_parse_boot_argn("anametal", &anametal, sizeof anametal);
 	const bool hasIop = PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop);
@@ -348,8 +352,9 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	st.pciID = pciID;
 	st.nouveau = nouveau;
 	st.metal = metal;
-	// virtio-gpu: per metal_policy.h (anaiop=0 off); an AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
-	st.pipes = anaPipesOn(metal, virtio, hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
+	// virtio-gpu and Intel Xe-LPG (AnathemaFB scanout pipe): per metal_policy.h (anaiop=0 off); an AnathemaNouveau
+	// card's pipes stay opt-in (anaiop non-zero)
+	st.pipes = anaPipesOn(metal, virtio || intel, hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
 	st.vblPeriodNS = 16666667;
 	gaRegister(ga);     // before the family's start: its display machine looks the accelerator up per framebuffer
 	IOLog("anathema-ga: display pipes %s (PCI %08x%s, Metal %s, anaiop %s%u)\n",

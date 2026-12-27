@@ -267,6 +267,10 @@ FBKind intelKind(uint16_t did)
 	uint16_t hi = did & 0xff00;
 	if (hi == 0x0400 || hi == 0x0a00 || hi == 0x0c00 || hi == 0x0d00) return kFBIntelHSW;
 	if (hi == 0x1900 || hi == 0x5900 || hi == 0x3e00 || hi == 0x9b00 || hi == 0x8700) return kFBIntelGen9;
+	// Gen12+ (Xe-LPG, display v14): Meteor Lake (0x7d40/45/55/60) and Arrow Lake (0x7d41/51/67). The pipe, transcoder
+	// and universal-plane register offsets match Gen9 (PRM / i915 xe_lpdp_display: pipe base 0x70000, transcoder base
+	// 0x60000, display MMIO base 0), so the same adopt-the-GOP probe reads them; the stride field is wider (12 bits).
+	if (hi == 0x7d00) return kFBIntelGen12;
 	return kFBNone;
 }
 
@@ -341,18 +345,31 @@ bool intelProbe(FBHW *h)
 			FB_LOG("intel: firmware plane is not linear 32 bpp (ctl 0x%x)", cntl);
 			return false;
 		}
-		h->stride = (rd32(h, PLANE_STRIDE + po) & 0x3ff) * 64;
+		// SKL plane stride is 10 bits (x64); ICL+/Gen12 widened it to 12 bits (i915 PLANE_STRIDE__MASK = GENMASK(11,0))
+		uint32_t smask = h->kind == kFBIntelGen12 ? 0xfff : 0x3ff;
+		h->stride = (rd32(h, PLANE_STRIDE + po) & smask) * 64;
 		h->surfOffset = surf;
 	}
-	if (!h->stride || h->surfOffset + (uint64_t)h->stride * m.srcH > h->apertureLen) {
-		FB_LOG("intel: firmware surface outside the aperture (off 0x%llx stride %u)", h->surfOffset, h->stride);
+	// Gen9 reused the firmware's aperture-mapped scanout, so the surface had to fit in the CPU GMADR aperture.
+	// Gen12/MTL puts the GOP framebuffer high in the 4 GB GGTT (seen at off 0xfdc00000), far outside the small
+	// CPU aperture; we reach it by rewriting its GGTT PTEs (intelScanoutRAM), not through the aperture. So bound
+	// Gen12 by the GGTT's own reach: the PTE array is mmioLen/2 bytes, 8 B/page, mapping mmioLen*256 bytes of
+	// graphics address space (4 GB for a 16 MB BAR0). The surface's last PTE must land inside that array.
+	uint64_t surfEnd = h->surfOffset + (uint64_t)h->stride * m.srcH;
+	uint64_t ggttReach = (h->mmioLen / 2 / 8) * 4096;
+	uint64_t surfLimit = h->kind == kFBIntelGen12 ? ggttReach : h->apertureLen;
+	if (!h->stride || surfEnd > surfLimit) {
+		FB_LOG("intel: firmware surface outside the %s (off 0x%llx stride %u end 0x%llx limit 0x%llx)",
+		       h->kind == kFBIntelGen12 ? "GGTT" : "aperture", h->surfOffset, h->stride,
+		       (unsigned long long)surfEnd, (unsigned long long)surfLimit);
 		return false;
 	}
 	// only the firmware's own allocation is known to be mapped in the GGTT
 	h->surfMax = (uint64_t)h->stride * m.srcH;
 	h->native = m;
 	FB_LOG("intel: %s %04x, pipe %c transcoder %d ddi %c mode %d, timing %ux%u (total %ux%u), source %ux%u, "
-	       "surface 0x%llx stride %u", h->kind == kFBIntelHSW ? "haswell" : "gen9", h->deviceID, 'A' + h->pipe,
+	       "surface 0x%llx stride %u", h->kind == kFBIntelHSW ? "haswell" : h->kind == kFBIntelGen12 ? "gen12" : "gen9",
+	       h->deviceID, 'A' + h->pipe,
 	       h->trans, 'A' + h->ddi, h->ddiMode, m.hActive, m.vActive, m.hActive + m.hBlank, m.vActive + m.vBlank,
 	       m.srcW, m.srcH, h->surfOffset, h->stride);
 	return true;
@@ -360,7 +377,10 @@ bool intelProbe(FBHW *h)
 
 bool intelStart(FBHW *h)
 {
-	readEDID(h);
+	// Gen12 EDID over GMBUS/AUX is deferred: those register blocks moved on the MTL combo/TC PHYs, and reading them
+	// with the Gen9 offsets would poke the wrong registers. The firmware's native timing (read in intelProbe) is
+	// enough to drive the panel the GOP already trained; EDID only adds alternative modes, which adopt-only skips.
+	if (h->kind != kFBIntelGen12) readEDID(h);
 	FBMode pref = {};
 	if (h->edidLen) {
 		FBMode em[8];
@@ -377,7 +397,9 @@ bool intelStart(FBHW *h)
 	}
 	h->modeCount = 0;
 	h->modes[h->modeCount++] = h->native;          // mode 1: exactly what the firmware set
-	if (h->flags & kANFBScaled)
+	// scaled modes need the pipe fitter/scaler programmed; on Gen12 that path is unverified, so adopt-only offers
+	// just the firmware's native mode and never touches the scaler.
+	if ((h->flags & kANFBScaled) && h->kind != kFBIntelGen12)
 		addStdModes(h, h->native, true, h->native.srcW, h->native.srcH, h->surfMax);
 	h->curMode = 0;
 
@@ -398,6 +420,12 @@ bool intelStart(FBHW *h)
 // Only the source size, the plane and the scaler change; the link keeps running at the native timing.
 bool intelSetMode(FBHW *h, uint32_t idx)
 {
+	// Gen12 is adopt-only: the firmware's plane is already live at the native mode and h->stride holds its real
+	// (padded) stride from intelProbe. We offer exactly that one mode and reprogram nothing — no plane, scaler or
+	// stride write — so the link stays precisely as the GOP trained it. (A RAM-backed scanout + GGTT remap, which
+	// the display pipe needs to composite, is the separate piece tracked in PROGRESS.md, not done here.)
+	if (h->kind == kFBIntelGen12)
+		return idx == 0;
 	const FBMode &m = h->modes[idx];
 	uint32_t po = pipeOff(h->pipe), pf = (uint32_t)h->pipe * 0x800;
 	uint32_t stride = idx == 0 ? h->modes[0].srcW * 4 : m.srcW * 4;
@@ -450,6 +478,68 @@ void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 	h->curVisible = visible;
 }
 
+// Gen12 display pipe: give the accelerator a scanout buffer it can actually wire. The firmware's plane scans out of
+// the GMADR aperture, a physical-range descriptor the IOAccelerator family refuses ("failed to wire down system
+// mapping"). So allocate system RAM, point the firmware's plane at it through the GGTT (no plane-register write — the
+// link stays exactly as the GOP trained it), and hand the RAM descriptor to the pipe. CPU console writes via the
+// aperture, the display's scanout, and the accelerator's copies then all alias the same RAM through the GGTT.
+// Gen12 (MTL) GGTT PTE (i915 mtl_ggtt_pte_encode): physical address in bits 45:12, present (bit 0), system RAM (no
+// GEN12_GGTT_PTE_LM, bit 1), carrying the firmware entry's PAT bits (53:52) so coherency matches the working scanout.
+IOMemoryDescriptor *intelScanoutRAM(FBHW *h)
+{
+	if (h->kind != kFBIntelGen12) return nullptr;          // only Gen12 is wired for this path so far
+	if (h->scanoutBuf) return h->scanoutBuf;               // already remapped
+	if (!h->stride || !h->native.srcH) return nullptr;
+
+	const uint64_t ADDR_MASK = 0x00003FFFFFFFF000ULL;      // GEN12_GGTT_PTE_ADDR_MASK, bits 45:12
+	const uint64_t PRESENT   = 0x1ULL;                     // GEN8_PAGE_PRESENT, bit 0
+	const uint64_t PAT_MASK  = 0x0030000000000000ULL;      // MTL_GGTT_PTE_PAT bits 53,52
+
+	uint64_t bytes = round_page((uint64_t)h->stride * h->native.srcH);
+	uint32_t pages = (uint32_t)(bytes / 4096);
+	// uncached for a first-correctness bring-up: the display sees every CPU/accelerator write with no cache flush.
+	IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+	    (IOOptionBits)(kIODirectionInOut | kIOMapInhibitCache), bytes, ADDR_MASK);
+	if (!buf) { FB_LOG("intel: scanout RAM alloc failed (%llu bytes)", bytes); return nullptr; }
+	if (void *va = buf->getBytesNoCopy()) bzero(va, bytes);
+
+	uint64_t *saved = IONewZero(uint64_t, pages);
+	if (!saved) { buf->release(); return nullptr; }
+
+	uint64_t gttBase = h->mmioLen / 2;
+	uint32_t firstPage = (uint32_t)(h->surfOffset / 4096);
+	for (uint32_t i = 0; i < pages; i++) {
+		addr64_t pa = buf->getPhysicalSegment((IOByteCount)i * 4096, nullptr, kIOMemoryMapperNone);
+		if (!pa) {
+			for (uint32_t j = 0; j < i; j++) {        // put back what we changed, then give up
+				uint32_t ro = (uint32_t)gttBase + (firstPage + j) * 8;
+				wr32(h, ro, (uint32_t)saved[j]);
+				wr32(h, ro + 4, (uint32_t)(saved[j] >> 32));
+			}
+			wr32(h, GFX_FLSH_CNTL, 1);
+			IODelete(saved, uint64_t, pages);
+			buf->release();
+			FB_LOG("intel: scanout RAM has no physical page %u of %u", i, pages);
+			return nullptr;
+		}
+		uint32_t off = (uint32_t)gttBase + (firstPage + i) * 8;
+		uint64_t oldPTE = (uint64_t)rd32(h, off) | ((uint64_t)rd32(h, off + 4) << 32);
+		saved[i] = oldPTE;
+		uint64_t newPTE = ((uint64_t)pa & ADDR_MASK) | PRESENT | (oldPTE & PAT_MASK);
+		wr32(h, off, (uint32_t)newPTE);
+		wr32(h, off + 4, (uint32_t)(newPTE >> 32));
+	}
+	(void)rd32(h, (uint32_t)gttBase + firstPage * 8);
+	wr32(h, GFX_FLSH_CNTL, 1);     // flush the GGTT TLB so the display fetches from the new entries
+
+	h->scanoutSavedPTE = saved;
+	h->scanoutPages = pages;
+	h->scanoutBuf = buf;
+	FB_LOG("intel: scanout remapped to %u RAM pages at GGTT 0x%llx (stride %u, %ux%u)", pages,
+	       (unsigned long long)h->surfOffset, h->stride, h->native.srcW, h->native.srcH);
+	return buf;
+}
+
 void intelStop(FBHW *h)
 {
 	if (h->hwCursor) {
@@ -458,4 +548,18 @@ void intelStop(FBHW *h)
 		h->hwCursor = false;
 	}
 	OSSafeReleaseNULL(h->curBuf);
+	if (h->scanoutBuf) {        // put the firmware's GGTT entries back, so the aperture scans out its own pages again
+		uint64_t gttBase = h->mmioLen / 2;
+		uint32_t firstPage = (uint32_t)(h->surfOffset / 4096);
+		for (uint32_t i = 0; i < h->scanoutPages; i++) {
+			uint32_t off = (uint32_t)gttBase + (firstPage + i) * 8;
+			wr32(h, off, (uint32_t)h->scanoutSavedPTE[i]);
+			wr32(h, off + 4, (uint32_t)(h->scanoutSavedPTE[i] >> 32));
+		}
+		wr32(h, GFX_FLSH_CNTL, 1);
+		if (h->scanoutSavedPTE) IODelete(h->scanoutSavedPTE, uint64_t, h->scanoutPages);
+		h->scanoutSavedPTE = nullptr;
+		h->scanoutPages = 0;
+		OSSafeReleaseNULL(h->scanoutBuf);
+	}
 }
