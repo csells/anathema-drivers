@@ -17,6 +17,8 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOUserClient.h>
+#include <sys/kauth.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
@@ -131,6 +133,7 @@ public:
 	void publishModeSize();
 	IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
 	IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override;
+	IOMemoryDescriptor *captureMemory();   // retained; the composited scanout, for the capture user client
 	IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
 	IOReturn getAppleSense(IOIndex index, UInt32 *senseType, UInt32 *primary, UInt32 *extended,
 	                       UInt32 *displayType) override;
@@ -529,8 +532,52 @@ IOReturn AnathemaFB::systemPower(void *target, void *, UInt32 message, IOService
 // IOFramebuffer runs the power management and hands each new state (enableController's table) down here. State 0 is a
 // system sleep: the device loses its power, so the mode is set again on the way out of it.
 // The display server's connection: its task may give display surfaces twins (ANVGPU_SURFACE_TWIN).
+// A read-only window onto the composited scanout, for a root capture tool. macOS reserves the framebuffer's own
+// system aperture to WindowServer (kIOReturnExclusiveAccess for a second server connection, kIOReturnUnsupported on the
+// shared one), so there is no stock way to read the on-screen pixels off-box; this maps the same scanout buffer the
+// display pipe presents, read-only, to a privileged client that opens the dedicated connection type. Not a security
+// relaxation (no signature/entitlement/sandbox change): it only hands the framebuffer's bytes to root.
+#define kAnaCaptureConnectType 0x414E4361u   // 'ANCa'
+
+class AnathemaFBCapture : public IOUserClient {
+	OSDeclareDefaultStructors(AnathemaFBCapture)
+	AnathemaFB *owner;
+public:
+	bool initCapture(AnathemaFB *o) { if (!IOUserClient::init()) return false; owner = o; return true; }
+	IOReturn clientClose() override { if (!isInactive()) terminate(); return kIOReturnSuccess; }
+	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override
+	{
+		if (type != 0 || !owner) return kIOReturnUnsupported;
+		IOMemoryDescriptor *md = owner->captureMemory();     // retained
+		if (!md) return kIOReturnNoMemory;
+		*options = kIOMapReadOnly;
+		*memory = md;
+		return kIOReturnSuccess;
+	}
+};
+OSDefineMetaClassAndStructors(AnathemaFBCapture, IOUserClient)
+
+IOMemoryDescriptor *AnathemaFB::captureMemory()
+{
+	IOMemoryDescriptor *md = nullptr;
+	if (hw.kind == kFBIntelGen12) { md = hw.scanoutBuf; if (md) md->retain(); }   // the RAM the GPU scans out
+	else md = vramRange(hw.surfMax);                                              // already +1
+	return md;
+}
+
 IOReturn AnathemaFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
 {
+	if (type == kAnaCaptureConnectType) {
+		if (kauth_cred_getuid(kauth_cred_get()) != 0) return kIOReturnNotPrivileged;   // root only
+		AnathemaFBCapture *uc = OSTypeAlloc(AnathemaFBCapture);
+		if (!uc) return kIOReturnNoMemory;
+		if (!uc->initCapture(this) || !uc->attach(this) || !uc->start(this)) {
+			OSSafeReleaseNULL(uc);
+			return kIOReturnError;
+		}
+		*client = uc;
+		return kIOReturnSuccess;
+	}
 	const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
 	if (rc == kIOReturnSuccess && type == kIOFBServerConnectType && hw.kind == kFBVirtio) virtioServer(&hw, task);
 	return rc;
