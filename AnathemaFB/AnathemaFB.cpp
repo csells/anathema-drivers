@@ -493,6 +493,17 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 		if (value) *value = hw.hwCursor;
 		return kIOReturnSuccess;
 	}
+	// WindowServer probes whether a framebuffer can run accelerated by GETTING kIOWindowServerActiveAttribute before it
+	// ever SETs it; IOFramebuffer's own answer is "unsupported", which makes WindowServer treat the display as a dumb
+	// framebuffer and never request acceleration, so the SET handler below (accepted when metalOn) is never reached.
+	// This was why adding kFBIntelGen12 to metalOn() did not light the panel: the SET was fixed but the GET probe still
+	// failed first. Report the attribute as supported and return the last state we accepted, wherever the Metal layer is
+	// up, matching the SET path. Observed on Lynx's 7d55: getAttribute('wsrv') -> 0xe00002c7 then no WindowServer-active.
+	if (attribute == kIOWindowServerActiveAttribute && metalOn()) {
+		if (value) *value = wsaa;
+		FB_LOG("output %u: getAttribute('wsrv') -> success (reported supported), value 0x%x", hw.head, wsaa);
+		return kIOReturnSuccess;
+	}
 	IOReturn r = IOFramebuffer::getAttribute(attribute, value);
 	static int n;
 	if (metalOn() && n++ < 24)

@@ -1573,8 +1573,13 @@ static void dp_announce(thread_call_param_t pipe, thread_call_param_t)
 	DPState &p = dps(pipe);
 	IOReturn r = p.fb && p.ops && p.ops->announceMode ? p.ops->announceMode(p.fb) : kIOReturnUnsupported;
 	p.announceTries++;
-	// the framebuffer has no work loop until it is first opened: try again every 2 s for a minute
-	if (r == kIOReturnNotReady && p.announceTries < 30 && p.announce) {
+	// The framebuffer has no work loop until WindowServer first opens it (kIOFBServerConnectType), and announceMode
+	// returns NotReady until then. On Lynx's Gen12 panel WindowServer does not open this framebuffer until ~95 s after
+	// the pipe is created (long after boot's early graphics bring-up) -- the old 60 s / 30-try window expired first, so
+	// the synthetic mode-change pair was never delivered and WindowServer stayed on the CPU path (never set wsrv-active).
+	// Keep retrying every 2 s while NotReady, up to ~10 min, so the announce survives until the framebuffer is opened.
+	// On a truly headless box (metalOn but no WindowServer) the framebuffer never opens and this stops after the cap.
+	if (r == kIOReturnNotReady && p.announceTries < 300 && p.announce) {
 		uint64_t deadline;
 		clock_interval_to_deadline(2, kSecondScale, &deadline);
 		thread_call_enter_delayed(p.announce, deadline);
