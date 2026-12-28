@@ -33,11 +33,82 @@ clang++ -std=gnu++17 $CF test/test_bc_entry_gen1.cpp -o "$t/test_bc_entry_gen1"
 clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 "$t/test_amrr"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
+clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
+bash ../AnxWiFi80211/test/test_iface_stop.sh "$t" -fsanitize=address,undefined
+"$t/test_beacon"
+# every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
+for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(' "$f" || { echo "$f: no wifiBeacon()"; exit 1; }; done
 "$t/test_scan_plan"
+# the Intel driver's own source on a stand-in for IOKit (test/host): no contiguous memory, one request at a time
+sh test/host/forward.sh "$t/inc"
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/$(basename $f).o"; O="$O $t/$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/inc" -Isrc/crypto -Isrc/iwl test/host/test_alloc.cpp $O -o "$t/test_alloc"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_alloc"
 # MediaTek; MT76_FW="patch.bin ram.bin ..." also checks the real firmware files
 clang $CF -Isrc/mt76 test/test_mt76_diag.c -o "$t/test_mt76_diag"
 "$t/test_mt76_diag"
 clang $CF src/mt76/mt76_fw.c src/mt76/mt76_air.c src/mt76/test_fw.c -o "$t/test_mt76_fw"
 "$t/test_mt76_fw" ${MT76_FW:-}
+# the Intel driver's own source on a stand-in for IOKit (test/host): management frames anybody can write
+sh test/host/forward.sh "$t/mgmt"
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/mgmt/$(basename $f).o"; O="$O $t/mgmt/$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_mgmt.cpp $O -o "$t/test_mgmt"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_mgmt"
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_scan_key.cpp $O -o "$t/test_scan_key"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_scan_key"
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_header.cpp $O -o "$t/test_header"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_header"
+# and numbers out of range from a card, or one that is gone
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_bounds.cpp $O -o "$t/test_bounds"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_bounds"
 # the tester report: no names, no addresses
 sh test/test_report.sh
+# Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
+bash test/rtw89/run.sh
+# the gate every frame passes, with real threads
+clang++ -std=gnu++17 -O2 -w -pthread test/host/test_gate.cpp -o "$t/test_gate"
+"$t/test_gate"
+# the Intel driver's own source on a stand-in for IOKit (test/host): a new key waits until the card has sent what it holds
+sh test/host/forward.sh "$t/rekey"
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/rekey/$(basename $f).o"; O="$O $t/rekey/$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_rekey.cpp $O -o "$t/test_rekey"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_rekey"
+OBJS=$O INC=$t/rekey bash test/mutants_rekey.sh
+# the MediaTek driver's own source on the same stand-in: frames whose report got lost, at a new key and on leaving
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt76/{mt76_fw,mt76_air}.c; do
+	clang $CF -Isrc/crypto -Isrc/mt76 -c $f -o "$t/rekey/mt-$(basename $f).o"; O="$O $t/rekey/mt-$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
+OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
+# a new group key there, on a chip that says which key a frame was under, one that doesn't, and one that is wrong
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_groupkey.cpp $O -o "$t/test_groupkey"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_groupkey"
+OBJS=$O INC=$t/rekey bash test/mutants_groupkey.sh
+# and the Qualcomm driver's station code, on a card that keeps numbers as qwx_xnu.c does
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/bss_params.c; do
+	clang $CF -w -Isrc/crypto -Isrc/iwl -c $f -o "$t/rekey/q-$(basename $f).o"; O="$O $t/rekey/q-$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
+OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
+# all four makers' own sources there: when the card may use the bus
+sh test/host/forward.sh "$t/rekey"
+OI=$(ls "$t"/rekey/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,wpa,fw,iwl_devices,bss_params,amrr,pnvm}.c.o | tr '\n' ' ') OM=$(echo "$t"/rekey/mt-*.o) OQ=$O
+for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89"; do
+	set -- $m; def=$1 dir=$2; shift 2
+	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_master.cpp "$@" -o "$t/test_master"
+	ASAN_OPTIONS=detect_leaks=0 "$t/test_master"
+done
+OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh

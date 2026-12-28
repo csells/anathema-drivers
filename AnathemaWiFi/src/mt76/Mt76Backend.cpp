@@ -30,6 +30,12 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+/* RootDomain.h uses these three, and 27's public headers define them nowhere */
+typedef uint64_t IOPMDriverAssertionType;
+typedef uint32_t IOPMDriverAssertionLevel;
+typedef uint64_t IOPMDriverAssertionID;
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -42,8 +48,12 @@
 #include "mt76_mcu.h"
 #include "mt76_fw.h"
 #include "mt76_fw_images.h"
+#include "../../../shared/fw_file.h"
+#include "../../../shared/pci_quiet.h"
 #include "mt76_air.h"
 #include "mt76_clear.h"
+#include "../mlme/tx_meter.h"
+#include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 #include "../wpa/rx_rules.h"
@@ -75,6 +85,9 @@ enum {
 	kJoinRocMs = 1000,          /* stay on the AP's channel for one exchange (3 tries of 300 ms) */
 	kIesMax = 1500,             /* the longest beacon the MAC lets in (macInit: 1536), without its fixed part */
 	kTxLostMs = 2000,           /* a frame later ones of its queue have overtaken by this much is done */
+	kGroupKeyRestMs = 10,       /* from the old group key's end to the last frame it decrypted on the ring */
+	kTxQuietMs = 100,           /* waiting for an empty queue: no report for so long, then a frame overtaken is done, and
+	                             * one that nothing has overtaken gets an empty frame sent behind it */
 	kTxStuckMs = 15000,         /* no frame done for so long: the chip hangs (if_iwx's watchdog waits as long) */
 	kRadioSwitchMs = 5000,      /* as Linux polls it */
 	kNoTid = 16,                /* frames without a QoS field, beside the 16 TIDs */
@@ -99,6 +112,7 @@ struct RxRing {
 	uint32_t n, tail;
 	uint32_t reg;
 	bool skip;                  /* in a packet longer than a buffer: up to its last one */
+	bool busy;                  /* being read */
 };
 
 struct Bss {
@@ -122,6 +136,7 @@ enum : uint32_t {
 	EV_FW_ERROR = 1u << 8,
 	EV_COUNTRY = 1u << 9,      /* setCountry(): program the new limits */
 	EV_SLOT = 1u << 10,        /* the access point changed the slot time */
+	EV_WOKE = 1u << 11,        /* the machine slept, and the card was in use before */
 	EV_QUIT = 1u << 31,
 };
 
@@ -163,6 +178,8 @@ public:
 	bool attach();
 
 	int powerOn() override;
+	int start();
+	void stopCard();
 	void powerOff() override;
 	bool isPoweredOn() const override { return up; }
 	void getCapabilities(WiFiCapabilities *caps) const override;
@@ -209,11 +226,14 @@ public:
 	uint32_t txCpu = 0, fwdlCpu = 0, mcuCpu = 0;
 	uint16_t tokenFree[kTokens];
 	uint32_t tokenFreeN = 0;
+	enum : uint8_t { kFilling = 1, kGiven = 2 };    /* a frame is being written into it; the chip has it */
 	uint8_t tokenBusy[kTokens];
 	struct { uint64_t at; uint32_t nth; bool mgmt; } tokenSent[kTokens];    /* when, the how-many-eth frame, which queue */
 	uint32_t txNth = 0, txDoneNth[2] = {};  /* frames given to the chip; the latest one done on each queue */
 	uint64_t txDoneAt = 0;
 	uint32_t txLost = 0;
+	anx_tx_meter txMeter;                   /* how many data frames the chip may have now */
+	bool txDoubt = false;                   /* checkTx() took frames back since the chip was last seen empty */
 	IOSimpleLock *txLock = nullptr;
 	volatile bool txFull = false;
 	uint32_t irqMask = 0;
@@ -228,6 +248,8 @@ public:
 	uint32_t events = 0;
 	uint8_t mcuSeq = 0;
 	uint8_t mcuWaitSeq = 0;
+	const void *ptkCmd = nullptr;       /* the command that brings a new pairwise key (mcuLock) */
+	bool mcuNewPtk = false;             /* it is the one waited for: with its answer the packet numbers start anew. evLock */
 	bool mcuWaiting = false;
 	uint8_t mcuResp[1536];
 	uint32_t mcuRespLen = 0;
@@ -247,6 +269,11 @@ public:
 	bool scanning = false;
 	uint8_t scanSeq = 0;
 	volatile bool radioOff = false;         /* the machine's radio switch */
+	volatile bool asleep = false;           /* the machine sleeps or goes down: the card stays off */
+	bool slept = false;                     /* ... and the front end wants it back afterwards */
+	StartGate gate;                         /* powerOn() or powerOff() runs */
+	IONotifier *sleepWake = nullptr;
+	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	volatile bool parked = false;           /* off for the front end, but the firmware runs, to read that switch */
 	uint64_t radioPollAt = 0;
 	volatile bool scanAborted = false;
@@ -263,7 +290,7 @@ public:
 	volatile bool leaving = false;          /* the access point announced a move: this link is over */
 	uint16_t lastSeq[kNoTid + 1];
 	bool staAdded = false, bssSet = false, rocHeld = false;
-	bool keysSet = false, externalSupplicant = false;
+	bool keysSet = false, externalSupplicant = false, openNet = false;
 	struct anx_wpa wpa;
 	uint8_t mgmtFrame[512];
 	uint32_t mgmtLen = 0;
@@ -279,7 +306,11 @@ public:
 	uint32_t lastRxKbps = 0;
 	IOSimpleLock *pnLock = nullptr;
 	struct anx_ccmp_replay rxPtk = {};
-	struct anx_ccmp_replay rxGtk[4] = {};
+	struct anx_ccmp_replay rxGtk = {};      /* of the one group key the chip has: gtkIdx, -1 for none */
+	int gtkIdx = -1;
+	uint8_t gtk[16] = {};
+	bool gtkIn = false;                     /* the chip took it */
+	bool gtkSeen = false, gtkOdd = false;   /* what the chip calls this key was logged */
 
 	WiFiStats stats{};
 	/* only the RX path (the work loop, gate closed) uses this; like the Intel backend's rxEth */
@@ -312,6 +343,10 @@ public:
 	void logNoAnswer();
 	mt76_diag seen = {};                    /* the last packets received, for logNoAnswer() */
 	void checkTx();
+	uint32_t takeBack(uint64_t now, uint64_t age);
+	void lostReports(uint32_t n);
+	bool chipEmpty();
+	bool noRoom(bool data) const;
 	bool pollRadioSwitch();
 	void park();
 	void stopDevice();
@@ -319,6 +354,7 @@ public:
 
 	void post(uint32_t ev);
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
+	uint32_t waitScan(uint32_t mask, uint32_t ms);
 	int mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, void *resp = nullptr, uint32_t *respLen = nullptr,
 	    uint32_t ms = 3000, bool quiet = false);
 	bool sendChunk(const uint8_t *d, uint32_t len);
@@ -370,8 +406,18 @@ public:
 	int bssInfo(bool on);
 	int edca();
 	int roc(bool on);
+	void newPtkCounters();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
+	bool startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc);
+	static IOReturn startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *goOn);
+	bool groupFresh(int keyId, int ctr, uint64_t pn);
 	int removeGroupKey();
+	bool txDrained(uint32_t ms, bool mgmtToo);
+	int sendNull();
+	/* a full queue takes longer than a second at the lowest rates, and it is worth the wait while it gets shorter: the
+	 * alternative is to leave. An access point gives up on message 4 after about three seconds */
+	bool holdTx() { return txStop(kGateHeld, [] { IOSleep(1); }) && txDrained(2500, false); }
+	int changePairwise(const uint8_t *key, uint32_t len);
 	void groupRekey();
 	const Bss *findBss(const WiFiJoinParams &p);
 	void forgetBss(const uint8_t *bssid);
@@ -535,7 +581,7 @@ bool Mt76Backend::attach()
 	remapLock = IOSimpleLockAlloc();
 	if (!mcuLock || !evLock || !txLock || !pnLock || !remapLock)
 		return false;
-	pci->setBusMasterEnable(true);
+	anaPCIQuiet(pci);
 	pci->setMemoryEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map || map->getLength() < 0x100000) {
@@ -558,6 +604,13 @@ bool Mt76Backend::attach()
 	target = OSTypeAlloc(AnxMt76Target);
 	if (!target || !target->initTarget(this))
 		return false;
+	/* registering a message interrupt switches bus mastering on: the card must have forgotten earlier rings by then */
+	if (ownChip(false) && ownChip(true)) {
+		dmaDisable();
+		wfsysReset();
+		wr(MT_WFDMA0_HOST_INT_ENA, 0);
+		ownChip(false);
+	}
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
 		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxMt76Target *)o)->be->interrupt(); }, pci, irqIndex);
@@ -566,28 +619,71 @@ bool Mt76Backend::attach()
 			OSSafeReleaseNULL(irq);
 		}
 	}
+	anaPCIQuiet(pci);
 	poller = IOTimerEventSource::timerEventSource(target,
 	    [](OSObject *o, IOTimerEventSource *t) { ((AnxMt76Target *)o)->be->pollTick(t); });
 	if (!poller || wl->addEventSource(poller) != kIOReturnSuccess)
 		return false;
 	if (kernel_thread_start(&Mt76Backend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
 		return false;
+	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
+	if (!sleepWake)
+		LOG("no news of sleep and shutdown: the card stays on then");
 	LOG("MediaTek 14c3:%04x, BAR0 %llu KiB, interrupt %s", devId, (unsigned long long)map->getLength() / 1024,
 	    irq ? "MSI" : "none (polling)");
 	return true;
 }
 
+/* sleep, shutdown, restart: the card off before the machine goes on, as IwlBackend::onSleepWake */
+IOReturn Mt76Backend::onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t)
+{
+	Mt76Backend *b = (Mt76Backend *)self;
+	switch (what) {
+	case kIOMessageSystemWillSleep:
+	case kIOMessageSystemWillPowerOff:
+	case kIOMessageSystemWillRestart:
+		b->asleep = true;
+		__sync_synchronize();
+		if (b->gate.wait()) {                    /* a start or stop that runs ends first */
+			b->slept |= b->up || b->parked;
+			b->stopCard();
+		} else {
+			LOG("the card is still being started or stopped as the machine goes down");
+			b->slept = true;
+			anaPCIQuiet(b->pci);
+		}
+		break;
+	case kIOMessageSystemHasPoweredOn:
+		b->asleep = false;
+		if (b->slept)
+			b->post(EV_WOKE);
+		b->slept = false;
+		break;
+	default:
+		return kIOReturnUnsupported;
+	}
+	if (arg)
+		((sleepWakeNote *)arg)->returnValue = 0;        /* done already */
+	return kIOReturnSuccess;
+}
+
 Mt76Backend::~Mt76Backend()
 {
+	if (sleepWake)
+		sleepWake->remove();
+	asleep = true;
+	__sync_synchronize();
+	gate.drain();
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
 		for (int i = 0; i < 200 && ctlThread; i++)
 			IOSleep(10);
 	}
-	powerOff();
+	stopCard();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
+	anaPCIQuiet(pci);
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	for (auto &r : rx) freeDma(r.bufs);
@@ -666,6 +762,7 @@ void Mt76Backend::resetRings()
 	}
 	txCpu = fwdlCpu = mcuCpu = 0;
 	IOSimpleLockLock(txLock);
+	anx_tx_meter_init(&txMeter, kTokens);
 	tokenFreeN = 0;
 	for (int i = kTokens - 1; i >= 0; i--) {
 		tokenFree[tokenFreeN++] = (uint16_t)i;
@@ -674,6 +771,7 @@ void Mt76Backend::resetRings()
 	txFull = false;
 	txDoneAt = nowMs();
 	txNth = txDoneNth[0] = txDoneNth[1] = 0;
+	txDoubt = false;
 	IOSimpleLockUnlock(txLock);
 	ringRegs(this, MT_TX_RING(MT7921_TXQ_BAND0), txDesc, kTxRingSize, 0);
 	ringRegs(this, MT_TX_RING(MT7921_TXQ_FWDL), fwdlDesc, kFwdlRingSize, 0);
@@ -780,6 +878,9 @@ uint32_t Mt76Backend::rxRing(RxRing &r)
 	MtDesc *d = (MtDesc *)r.desc.va;
 	uint32_t n = 0;
 
+	if (r.busy)
+		return 0;
+	r.busy = true;
 	while (n < r.n) {
 		uint32_t i = r.tail;
 		uint32_t ctrl = d[i].ctrl;
@@ -805,6 +906,7 @@ uint32_t Mt76Backend::rxRing(RxRing &r)
 		__sync_synchronize();
 		wr(r.reg + 8, (r.tail + r.n - 1) % r.n);
 	}
+	r.busy = false;
 	return n;
 }
 
@@ -925,6 +1027,7 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 	events &= ~EV_MCU_DONE;
 	mcuWaitSeq = mcuSeq;
 	mcuWaiting = wait;
+	mcuNewPtk = wait && data && data == ptkCmd;
 	mcuRespLen = 0;
 	IOLockUnlock(evLock);
 
@@ -1409,10 +1512,16 @@ void Mt76Backend::stopDevice()
 	dmaDisable();
 	wfsysReset();
 	ownChip(false);
+	anaPCIQuiet(pci);
 	devAdded = false;
 }
 
 int Mt76Backend::powerOn()
+{
+	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); });
+}
+
+int Mt76Backend::start()
 {
 	if (up)
 		return kWiFiOK;
@@ -1444,6 +1553,7 @@ int Mt76Backend::powerOn()
 	if (!dmaDisable())
 		goto out;
 	resetRings();
+	anaPCIMaster(pci, !gate.late());
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);
 	if (irq)
 		irq->enable();
@@ -1471,6 +1581,11 @@ out:
 }
 
 void Mt76Backend::powerOff()
+{
+	gate.off(asleep, [this] { stopCard(); }, [] {});
+}
+
+void Mt76Backend::stopCard()
 {
 	if (!up && !parked)
 		return;
@@ -1501,6 +1616,7 @@ void Mt76Backend::powerOff()
 	dmaDisable();
 	wfsysReset();
 	ownChip(false);
+	anaPCIQuiet(pci);
 	scanning = false;
 	devAdded = false;
 }
@@ -1551,7 +1667,7 @@ void Mt76Backend::handleTxFree(const uint8_t *p, uint32_t len)
 {
 	if (len < sizeof(struct mt76_connac_tx_free))
 		return;
-	uint32_t count = MT_GET(MT_TX_FREE_MSDU_CNT, le16(p + 2)), o = sizeof(struct mt76_connac_tx_free);
+	uint32_t count = MT_GET(MT_TX_FREE_MSDU_CNT, le16(p + 2)), o = sizeof(struct mt76_connac_tx_free), n = 0;
 	bool wake = false;
 
 	IOSimpleLockLock(txLock);
@@ -1561,17 +1677,19 @@ void Mt76Backend::handleTxFree(const uint8_t *p, uint32_t len)
 			continue;                           /* says whose frames follow: there is one peer */
 		i++;
 		uint32_t t = MT_GET(MT_TX_FREE_MSDU_ID, info);
-		if (t < kTokens && tokenBusy[t]) {
+		if (t < kTokens && tokenBusy[t] == kGiven) {
 			uint32_t &done = txDoneNth[tokenSent[t].mgmt];
 			if ((int32_t)(tokenSent[t].nth - done) > 0)
 				done = tokenSent[t].nth;
 			txDoneAt = nowMs();
 			tokenBusy[t] = 0;
 			tokenFree[tokenFreeN++] = (uint16_t)t;
+			n++;
 			if (MT_GET(MT_TX_FREE_STATUS, info))
 				stats.txErrors++;
 		}
 	}
+	anx_tx_meter_done(&txMeter, n, kTokens - tokenFreeN, nowMs());
 	if (txFull && tokenFreeN >= kTokens / 8) {
 		txFull = false;
 		wake = true;
@@ -1581,26 +1699,56 @@ void Mt76Backend::handleTxFree(const uint8_t *p, uint32_t len)
 		client->wifiTxSpace();
 }
 
-/* the transmit watchdog, every second. The chip reports the frames of a queue as done in their order (they go to one
- * station), so a frame that later ones have overtaken is done too and only its report was lost: its buffer is free. When
- * nothing at all is reported any more, the chip hangs without saying so, and is started over as after an assert */
+/* The chip keeps no frame for the access point. It says so itself: the order of its reports is not enough before a key
+ * goes, nothing promises that it reports the frames of a queue in their order. What it has not taken from the ring yet is
+ * not in this answer, but no report of a later frame speaks for that either */
+bool Mt76Backend::chipEmpty()
+{
+	for (unsigned n = 0; n < 4; n++)
+		if (!(rd(MT_PLE_AC_QEMPTY(n)) & 1u << kApWcid))
+			return false;
+	return true;
+}
+
+/* A frame that a later one of its queue has overtaken by AGE ms is taken as done: only its report was lost, and its buffer
+ * is free. Before a key goes this is half the proof, see txDrained(). How many there were; with txLock held */
+uint32_t Mt76Backend::takeBack(uint64_t now, uint64_t age)
+{
+	uint32_t lost = 0;
+	for (uint32_t t = 0; t < kTokens; t++) {
+		if (tokenBusy[t] != kGiven || now - tokenSent[t].at < age ||
+		    (int32_t)(txDoneNth[tokenSent[t].mgmt] - tokenSent[t].nth) <= 0)
+			continue;
+		tokenBusy[t] = 0;
+		tokenFree[tokenFreeN++] = (uint16_t)t;
+		lost++;
+	}
+	return lost;
+}
+
+/* no spin lock held: this writes to the log, the first time */
+void Mt76Backend::lostReports(uint32_t n)
+{
+	if (n && !txLost)
+		LOG("%u sent frames were never reported done: their buffers are used again", n);
+	txLost += n;
+}
+
+/* the transmit watchdog, every second: frames whose report was lost. When nothing at all is reported any more, the chip
+ * hangs without saying so, and is started over as after an assert */
 void Mt76Backend::checkTx()
 {
-	uint32_t lost = 0, held = 0;
+	uint32_t held = 0;
 	bool wake = false;
 
 	IOSimpleLockLock(txLock);
 	/* read with the lock held: no frame can be younger than this, which would make its age enormous */
 	uint64_t now = nowMs(), oldest = now;
+	uint32_t lost = takeBack(now, kTxLostMs);
+	txDoubt |= lost != 0;
 	for (uint32_t t = 0; t < kTokens; t++) {
 		if (!tokenBusy[t])
 			continue;
-		if (now - tokenSent[t].at > kTxLostMs && (int32_t)(txDoneNth[tokenSent[t].mgmt] - tokenSent[t].nth) > 0) {
-			tokenBusy[t] = 0;
-			tokenFree[tokenFreeN++] = (uint16_t)t;
-			lost++;
-			continue;
-		}
 		held++;
 		if (tokenSent[t].at < oldest)
 			oldest = tokenSent[t].at;
@@ -1612,11 +1760,7 @@ void Mt76Backend::checkTx()
 	/* a few frames, not one: a lost report on an idle link is no reason to start over */
 	bool stuck = held >= 4 && now - oldest > kTxStuckMs && now - txDoneAt > kTxStuckMs;
 	IOSimpleLockUnlock(txLock);
-	if (lost) {
-		if (!txLost)
-			LOG("%u sent frames were never reported done: their buffers are used again", lost);
-		txLost += lost;
-	}
+	lostReports(lost);
 	if (wake)
 		client->wifiTxSpace();
 	if (stuck && up) {
@@ -1702,6 +1846,14 @@ void Mt76Backend::handleEvent(const uint8_t *p, uint32_t len)
 	}
 	if (h->ext_eid == MCU_EXT_EVENT_RATE_REPORT || !h->seq)
 		return;
+	IOLockLock(evLock);
+	bool newPtk = mcuNewPtk && mcuWaiting && h->seq == mcuWaitSeq;
+	if (newPtk)
+		mcuNewPtk = false;
+	IOLockUnlock(evLock);
+	/* the status as mcu() reads it: a refused key changes nothing */
+	if (newPtk && len >= sizeof *h + 8 && !le32((const uint8_t *)h + sizeof *h + 4))
+		newPtkCounters();
 	IOLockLock(evLock);
 	if (mcuWaiting && h->seq == mcuWaitSeq) {
 		mcuRespLen = len < sizeof mcuResp ? len : sizeof mcuResp;
@@ -1837,6 +1989,7 @@ void Mt76Backend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_
 			stats.beacons++;
 			lastBeaconMs = nowMs();
 			if (sub == 0x80) {
+				client->wifiBeacon(f, len);
 				struct mt76_air_bss_info i;
 				mt76_air_bss_info(f + 36, len - 36, &i);
 				if (i.csa)
@@ -1999,6 +2152,25 @@ void Mt76Backend::handleData(const uint8_t *f, uint32_t len, bool decrypted, int
 	deliver(rxEth, 14 + payload, f[4] & 1, qos ? f[24] & 0x0f : 0, qos, decrypted, keyId, pn, havePn);
 }
 
+/* Is this group frame new? The chip holds one group key at a time (installGroupKey), so its counter is the right one also
+ * when the chip does not say which key it used: 0 is never a group key's number. A chip that names another key than the one
+ * it was given is not believed, and the frame is dropped. */
+bool Mt76Backend::groupFresh(int keyId, int ctr, uint64_t pn)
+{
+	IOSimpleLockLock(pnLock);
+	int idx = gtkIdx;
+	bool known = idx >= 0 && (keyId == idx || !keyId);
+	bool fresh = known && anx_ccmp_replay_check(&rxGtk, ctr, pn);
+	bool &said = known ? gtkSeen : gtkOdd;
+	bool tell = idx >= 0 && !said;
+	if (tell)
+		said = true;
+	IOSimpleLockUnlock(pnLock);
+	if (tell)
+		LOG("group key %d: the chip marks its frames with key number %d%s", idx, keyId, known ? "" : ", dropped");
+	return fresh;
+}
+
 /* an Ethernet frame from the access point: replay check, then EAPOL to the key agreement and the rest to the host */
 void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint8_t tid, bool qos, bool decrypted,
     int keyId, uint64_t pn, bool havePn)
@@ -2013,10 +2185,15 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 			stats.rxDropped++;                      /* without its number a replay could not be told */
 			return;
 		}
-		struct anx_ccmp_replay *rc = multicast ? &rxGtk[keyId & 3] : &rxPtk;
-		IOSimpleLockLock(pnLock);
-		int fresh = anx_ccmp_replay_check(rc, qos ? tid : ANX_CCMP_CTR_NONQOS, pn);
-		IOSimpleLockUnlock(pnLock);
+		int ctr = qos ? tid : ANX_CCMP_CTR_NONQOS;
+		bool fresh;
+		if (multicast) {
+			fresh = groupFresh(keyId, ctr, pn);
+		} else {
+			IOSimpleLockLock(pnLock);
+			fresh = anx_ccmp_replay_check(&rxPtk, ctr, pn);
+			IOSimpleLockUnlock(pnLock);
+		}
 		if (!fresh) {
 			stats.rxDropped++;
 			return;
@@ -2058,6 +2235,12 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 
 /* one 802.11 frame on the data ring: TXD and TXP, then the frame, in a token's buffer; the chip gives the token back
  * when it is done (mt7921e_tx_prepare_skb, mt76_connac2_mac_write_txwi, mt76_connac_write_hw_txp) */
+/* no buffer left, or, for DATA, as much in the chip as is good (tx_meter.h). There is no command that empties its queues. With txLock held */
+bool Mt76Backend::noRoom(bool data) const
+{
+	return !tokenFreeN || (data && kTokens - tokenFreeN >= txMeter.limit);
+}
+
 int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, TxKind kind, bool protect, uint16_t wcid)
 {
 	if (!dmaOn)
@@ -2065,14 +2248,15 @@ int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, 
 	if (MT_TXD_SIZE + sizeof(struct mt76_connac_hw_txp) + len > kTokenBuf || len < hdrLen)
 		return kWiFiErrInval;
 	IOSimpleLockLock(txLock);
-	if (!tokenFreeN) {
+	if (noRoom(kind == TX_DATA)) {
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrBusy;
 	}
+	if (tokenFreeN == kTokens)
+		anx_tx_meter_begin(&txMeter, nowMs());
 	uint32_t t = tokenFree[--tokenFreeN];
-	tokenBusy[t] = 1;
+	tokenBusy[t] = kFilling;
 	tokenSent[t].at = nowMs();
-	tokenSent[t].nth = ++txNth;
 	tokenSent[t].mgmt = kind == TX_MGMT;
 	uint16_t seq = (uint16_t)((txSeq++ & 0xfff) << 4);
 	IOSimpleLockUnlock(txLock);
@@ -2111,6 +2295,10 @@ int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, 
 	txp->ptr[0].len0 = (uint16_t)(len | MT_TXD_LEN_LAST);
 
 	IOSimpleLockLock(txLock);
+	/* its number says its place on the ring: two threads may come here in another order than above */
+	tokenSent[t].nth = ++txNth;
+	tokenSent[t].at = nowMs();
+	tokenBusy[t] = kGiven;
 	MtDesc *d = (MtDesc *)txDesc.va + txCpu;
 	d->buf0 = pa;
 	d->buf1 = 0;
@@ -2155,7 +2343,7 @@ int Mt76Backend::tx(const void *frame, size_t len)
 	int r = sendFrame(buf, o, 24, eapol ? TX_EAPOL : TX_DATA, keysSet, kApWcid);
 	if (r == kWiFiErrBusy) {
 		IOSimpleLockLock(txLock);
-		bool full = !tokenFreeN;
+		bool full = noRoom(!eapol);
 		if (full)
 			txFull = true;
 		IOSimpleLockUnlock(txLock);
@@ -2183,6 +2371,15 @@ int Mt76Backend::sendEapol(const uint8_t *eapol, size_t len)
 		buf[1] |= 0x40;
 	/* at the lowest rate, as the 4-way handshake decides the join; protected once a pairwise key is installed */
 	return sendFrame(buf, o + (uint32_t)len, 24, TX_EAPOL, keysSet, kApWcid);
+}
+
+/* a data frame without data, to the access point (never encrypted): behind the others on the data ring */
+int Mt76Backend::sendNull()
+{
+	uint8_t buf[30];
+	dataHeader(buf, cur.r.bssid, mac, cur.r.bssid);
+	buf[0] = 0x48;
+	return sendFrame(buf, 24, 24, TX_EAPOL, false, kApWcid);
 }
 
 int Mt76Backend::sendMgmt(uint8_t fc0, const uint8_t *body, uint32_t len)
@@ -2419,6 +2616,17 @@ int Mt76Backend::roc(bool on)
 	return mcu(MCU_UNI_CMD(MCU_UNI_CMD_ROC), &a, sizeof a, false);
 }
 
+/* The chip has the new pairwise key (in the receive path, at its answer). What it decrypted with the old one came before
+ * and may still lie in the frames' ring: taken first, by the old numbers. Started anew any earlier, the numbers would be
+ * raised again by one of these frames, and every frame of the new key be a replay: a link without traffic. */
+void Mt76Backend::newPtkCounters()
+{
+	rxRing(rx[1]);
+	IOSimpleLockLock(pnLock);
+	anx_ccmp_replay_reset(&rxPtk, 0);
+	IOSimpleLockUnlock(pnLock);
+}
+
 /* a key in a station record (mt76_connac_mcu_add_key): the pairwise one with the access point, a group one with our
  * own record. The chip numbers what it sends; we check what it received (the RSC starts the group key's counter) */
 int Mt76Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc)
@@ -2434,16 +2642,60 @@ int Mt76Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint
 	s->key[0].key_id = idx;
 	s->key[0].key_len = 16;
 	memcpy(s->key[0].key, key, len > 16 ? 16 : len);
-	IOSimpleLockLock(pnLock);
 	if (pairwise)
-		anx_ccmp_replay_reset(&rxPtk, 0);
-	else
-		anx_ccmp_replay_reset(&rxGtk[idx & 3], rsc ? anx_ccmp_pn_le(rsc) : 0);
-	IOSimpleLockUnlock(pnLock);
+		ptkCmd = c.d;
+	else if (!startGroupKey(idx, s->key[0].key, rsc))
+		return kWiFiOK;
 	int r = mcu(MCU_UNI_CMD(MCU_UNI_CMD_STA_REC_UPDATE), c.d, c.n, true);
+	if (pairwise)
+		ptkCmd = nullptr;
+	else
+		gtkIn = !r;
 	bzero(c.d, sizeof c.d);
 	LOG("%s key %u installed in the chip (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
 	return r;
+}
+
+IOReturn Mt76Backend::startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *goOn)
+{
+	Mt76Backend *b = (Mt76Backend *)(void *)self;
+	uint64_t from = *(uint64_t *)start;
+
+	b->rxRing(b->rx[1]);            /* still by the old numbers */
+	IOSimpleLockLock(b->pnLock);
+	if (goOn)
+		for (uint64_t last : b->rxGtk.last)
+			from = last > from ? last : from;
+	anx_ccmp_replay_reset(&b->rxGtk, from);
+	b->gtkIdx = (int)(uintptr_t)idx;
+	memcpy(b->gtk, key, sizeof b->gtk);
+	b->gtkIn = b->gtkSeen = b->gtkOdd = false;
+	IOSimpleLockUnlock(b->pnLock);
+	return kIOReturnSuccess;
+}
+
+/* Before the chip gets a group key. Not every chip says under which group key a frame came, so the old one leaves the chip
+ * and what it decrypted leaves the ring, by the old numbers; only then may the numbers start at those of the new key. They
+ * never go back for a key that was in use, nor when the chip did not confirm that the old one is gone: a frame recorded
+ * earlier would be taken a second time. False: the chip has this very key already. */
+bool Mt76Backend::startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc)
+{
+	uint64_t start = rsc ? anx_ccmp_pn_le(rsc) : 0;
+	bool had = gtkIdx >= 0, same = had && !memcmp(gtk, key, sizeof gtk);
+	bool gone = true;
+
+	if (same && idx == gtkIdx && gtkIn)
+		return false;
+	if (had) {
+		gone = removeGroupKey() == kWiFiOK;
+		IOSleep(kGroupKeyRestMs);       /* a frame that was on its way through the chip */
+	}
+	/* on the work loop, as the interrupt: nothing else reads the ring meanwhile */
+	wl->runAction(startGroupNumbers, (OSObject *)(void *)this, (void *)(uintptr_t)idx, (void *)key, &start,
+	    (void *)(uintptr_t)(had && (same || !gone)));
+	if (!gone)
+		LOG("the old group key did not leave the chip: the packet numbers go on");
+	return true;
 }
 
 int Mt76Backend::removeGroupKey()
@@ -2452,6 +2704,23 @@ int Mt76Backend::removeGroupKey()
 	struct mt76_sta_rec_sec *s = (struct mt76_sta_rec_sec *)c.tlv(STA_REC_KEY_V2, 8);
 	s->add = 1;
 	return mcu(MCU_UNI_CMD(MCU_UNI_CMD_STA_REC_UPDATE), c.d, c.n, true);
+}
+
+/* The end of a scan. The access point's key messages are answered by this thread, and it gives up after some three seconds, sooner than
+ * a scan of all channels ends: so a key message ends the scan (what was found counts), and the control loop answers it */
+uint32_t Mt76Backend::waitScan(uint32_t mask, uint32_t ms)
+{
+	bool keys = linkState == kLinkUp && keysSet && !externalSupplicant;
+	uint32_t got = waitEvents(mask | (keys ? EV_EAPOL : 0), ms);
+	if (!(got & EV_EAPOL))
+		return got;
+	if (!(got & mask)) {
+		LOG("a key message from the access point: the scan ends early");
+		abortScan();
+		got |= waitEvents(mask, 1000);
+	}
+	post(EV_EAPOL);
+	return got & mask;
 }
 
 /* ---- scan ---------------------------------------------------------------------------------------------------- */
@@ -2500,7 +2769,7 @@ bool Mt76Backend::hwScan(const uint8_t *chans, unsigned n, bool passive, const W
 	IOLockUnlock(evLock);
 	if (mcu(MCU_CE_CMD(MCU_CE_CMD_START_HW_SCAN), &s, sizeof s, false))
 		return false;
-	if (waitEvents(EV_SCAN_DONE | EV_QUIT, 15000) & EV_SCAN_DONE)
+	if (waitScan(EV_SCAN_DONE | EV_QUIT, 15000) & EV_SCAN_DONE)
 		return true;
 	struct { uint8_t seq, ext, rsv[2]; } MT_PACKED ca = { scanSeq, 0, {} };
 	mcu(MCU_CE_CMD(MCU_CE_CMD_CANCEL_HW_SCAN), &ca, sizeof ca, false);
@@ -2568,6 +2837,7 @@ void Mt76Backend::setLink(uint32_t state, int reason)
 		LOG("interrupts: %u; packets found by the poll instead: %u times", irqCount, pollFound);
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
+	txGateFor(state, openNet, keysSet);
 	client->wifiLinkChanged(state, reason);
 }
 
@@ -2623,12 +2893,14 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 	cur = *b;
 	cur.r.ies = nullptr;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
+	openNet = p.security == kWiFiSecOpen;
 	keysSet = false;
 	aid = 0;
 	IOSimpleLockLock(pnLock);
 	anx_ccmp_replay_reset(&rxPtk, 0);
-	for (auto &g : rxGtk)
-		anx_ccmp_replay_reset(&g, 0);
+	anx_ccmp_replay_reset(&rxGtk, 0);
+	gtkIdx = -1;
+	bzero(gtk, sizeof gtk);
 	IOSimpleLockUnlock(pnLock);
 	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
@@ -2824,6 +3096,14 @@ int Mt76Backend::setKey(const WiFiKey &k)
 		return kWiFiErrNotUp;
 	if (k.cipher != kCipherCCMP || k.keyLen != 16)
 		return kWiFiErrUnsupported;
+	if (k.pairwise && linkState == kLinkUp) {
+		int c = changePairwise(k.key, k.keyLen);
+		if (c) {
+			deauthReason = 1;
+			post(EV_DEAUTH);
+		}
+		return c;
+	}
 	int r = installKey(k.pairwise, k.index, k.key, k.keyLen, k.pairwise ? nullptr : k.rsc);
 	if (!r && k.pairwise) {
 		roc(false);
@@ -2837,6 +3117,7 @@ void Mt76Backend::doDisconnect(uint16_t reason, bool sendDeauth)
 {
 	assocDone = false;
 	txOff = true;
+	txStop(kGateShut, [] { IOSleep(1); });
 	if (sendDeauth && staAdded) {
 		uint8_t b[2];
 		wle16(b, reason);
@@ -2852,13 +3133,13 @@ void Mt76Backend::doDisconnect(uint16_t reason, bool sendDeauth)
  * already given to the chip leave first: they name the record by its index */
 void Mt76Backend::leave()
 {
-	for (int i = 0; i < 50; i++) {
-		IOSimpleLockLock(txLock);
-		bool idle = tokenFreeN == kTokens;
-		IOSimpleLockUnlock(txLock);
-		if (idle || !dmaOn)
-			break;
-		IOSleep(2);
+	/* no frame may outlive the key it is to be sent under: a card that keeps some starts anew, which empties it */
+	if (dmaOn && !txDrained(1000, true)) {
+		LOG("frames left in the card on leaving");
+		bssSet = staAdded = false;
+		if (up)                         /* else powerOff() is about to stop it */
+			post(EV_FW_ERROR);
+		return;
 	}
 	roc(false);
 	if (bssSet)
@@ -2873,6 +3154,63 @@ void Mt76Backend::leave()
 }
 
 /* ---- the control thread ------------------------------------------------------------------------------------------ */
+
+/* the card has sent, or given up on, every data frame it was given; a second without a report is the end of the wait, MS
+ * in all. MGMTTOO: wait for the management frames as well, but they carry no key, so one that is never reported decides
+ * nothing. Nothing new comes while this waits, and checkTx() can't run, so a frame whose report was lost has to be found
+ * here. It takes two proofs, both kTxQuietMs old: the chip says that it keeps nothing for the access point, and a later
+ * frame of the queue was reported done; for the last one a frame without data is sent to be that. Without them this says
+ * no, for the frame may still be in the card */
+bool Mt76Backend::txDrained(uint32_t ms, bool mgmtToo)
+{
+	uint64_t start = nowMs(), nullAt = 0, emptyAt = 0;
+	unsigned nulls = 0;
+	for (;;) {
+		uint32_t mgmt = 0, data = 0, lost = 0;
+		IOSimpleLockLock(txLock);
+		uint64_t now = nowMs(), still = now - (txDoneAt > start ? txDoneAt : start);
+		bool quiet = still >= kTxQuietMs;
+		IOSimpleLockUnlock(txLock);
+		/* asked only when a report is missing: a read of the chip costs a microsecond or two */
+		if (!(quiet || nulls || txDoubt) || !chipEmpty())
+			emptyAt = 0;
+		else if (!emptyAt)
+			emptyAt = now;
+		bool empty = emptyAt && now - emptyAt >= kTxQuietMs;
+		IOSimpleLockLock(txLock);
+		if (quiet && empty)
+			lost = takeBack(now, kTxQuietMs);
+		for (uint32_t t = 0; t < kTokens; t++)
+			if (tokenBusy[t])
+				(tokenSent[t].mgmt ? mgmt : data)++;
+		IOSimpleLockUnlock(txLock);
+		lostReports(lost);
+		if (!data && (!txDoubt || empty) && (!mgmt || !mgmtToo || quiet)) {
+			txDoubt = false;
+			return true;
+		}
+		if (still >= 1000 || now - start >= ms) {
+			LOG("%u frames without a report, %s", data, emptyAt ? "none in the chip's queues" : "the chip keeps some");
+			return false;
+		}
+		if (data && staAdded && quiet && now - nullAt >= kTxQuietMs && nulls < 5 && sendNull() == kWiFiOK) {
+			nulls++;
+			nullAt = now;
+		}
+		IOSleep(2);
+	}
+}
+
+/* a new pairwise key while the link is up: no frame is sent while a key is changed. On an error the gate stays shut and
+ * the caller leaves */
+int Mt76Backend::changePairwise(const uint8_t *key, uint32_t len)
+{
+	int r = holdTx() ? installKey(true, 0, key, len, nullptr) : kWiFiErrTimeout;
+	LOG("pairwise rekey: new pairwise key (%s)", r ? "not installed, leaving" : "installed");
+	txOpen(r ? kGateShut : kGateKeyed);
+	client->wifiTxSpace();
+	return r;
+}
 
 /* EAPOL while the link is up: a group rekey, or a new 4-way handshake (a pairwise rekey). The pairwise key changes
  * in place (one key id), so the frames already queued under the old key leave first, or the AP would drop them */
@@ -2897,19 +3235,17 @@ void Mt76Backend::groupRekey()
 	}
 	if ((ev & ANX_WPA_EV_DONE) && !(ev & ANX_WPA_EV_INSTALL_PTK))
 		LOG("message 3 again: answered, the pairwise key stays as it is");
+	/* message 4 goes out under the old key, behind the frames already queued; held first, so that it finds room */
+	if ((ev & ANX_WPA_EV_INSTALL_PTK) && !holdTx()) {
+		LOG("pairwise rekey: the card does not let go of its frames, leaving");
+		doDisconnect(1, true);
+		return;
+	}
 	if (ev & ANX_WPA_EV_SEND)
 		sendEapol(out, outLen);
-	if (ev & ANX_WPA_EV_INSTALL_PTK) {
-		for (int i = 0; i < 100; i++) {
-			IOSimpleLockLock(txLock);
-			bool idle = tokenFreeN == kTokens;
-			IOSimpleLockUnlock(txLock);
-			if (idle)
-				break;
-			IOSleep(2);
-		}
-		int r = installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
-		LOG("pairwise rekey: new pairwise key (%s)", r ? "not installed" : "installed");
+	if ((ev & ANX_WPA_EV_INSTALL_PTK) && changePairwise(anx_wpa_tk(&wpa), 16)) {
+		doDisconnect(1, true);
+		return;
 	}
 	if (ev & ANX_WPA_EV_INSTALL_GTK) {
 		int r = installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk, (uint32_t)wpa.gtk_len, wpa.gtk_rsc);
@@ -2927,17 +3263,18 @@ void Mt76Backend::ctlMain(void *arg, wait_result_t)
 void Mt76Backend::ctlLoop()
 {
 	while (!quitting) {
-		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_COUNTRY | EV_SLOT, 1000);
+		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_COUNTRY | EV_SLOT |
+		    EV_WOKE, 1000);
 		if (quitting || (got & EV_QUIT))
 			break;
+		if ((got & EV_WOKE) && !up && !parked)
+			client->wifiFatalError(kWiFiErrIO);     /* the card is off since the sleep: start it again */
 		if (got & EV_FW_ERROR) {
 			if (up) {
 				LOG("the firmware failed: the device is stopped");
+				txStop(kGateShut, [] { IOSleep(1); });
 				up = false;
-				dmaOn = false;
-				wr(MT_WFDMA0_HOST_INT_ENA, 0);
-				if (irq)
-					irq->disable();
+				stopDevice();
 				staAdded = bssSet = keysSet = rocHeld = devAdded = false;
 				scanning = false;
 				if (linkState != kLinkDown)
@@ -3162,6 +3499,21 @@ static const struct anx_mt76_fw_image *fwImage(const char *name)
 	for (unsigned i = 0; i < anx_mt76_fw_image_count; i++)
 		if (!strcmp(anx_mt76_fw_images[i].name, name) && anx_mt76_fw_images[i].len)
 			return &anx_mt76_fw_images[i];
+	/* or read from the disk (shared/fw_file.h); they stay where they are, so do these */
+	static struct anx_mt76_fw_image files[4];
+	int pin = anx_fw_pin_index(name);
+	const uint8_t *data;
+	size_t len;
+	if (pin < 0 || !anx_fw_get(name, &data, &len))
+		return nullptr;
+	for (auto &f : files) {
+		if (f.name && f.name != anx_fw_pins[pin].name)
+			continue;
+		f.data = data;
+		f.len = (unsigned)len;
+		f.name = anx_fw_pins[pin].name;
+		return &f;
+	}
 	return nullptr;
 }
 
@@ -3183,10 +3535,13 @@ anxwifi::WiFiBackend *anxwifi_mt76_create(IOService *owner, void *pciv, anxwifi:
 	Mt76Backend *b = new Mt76Backend(owner, pci, client, dev);
 	if (!b)
 		return nullptr;
-	b->patchFile = fwImage(m22 ? "WIFI_MT7922_patch_mcu_1_1_hdr.bin" : "WIFI_MT7961_patch_mcu_1_2_hdr.bin");
-	b->ramFile = fwImage(m22 ? "WIFI_RAM_CODE_MT7922_1.bin" : "WIFI_RAM_CODE_MT7961_1.bin");
+	const char *names[] = { m22 ? "WIFI_MT7922_patch_mcu_1_1_hdr.bin" : "WIFI_MT7961_patch_mcu_1_2_hdr.bin",
+		m22 ? "WIFI_RAM_CODE_MT7922_1.bin" : "WIFI_RAM_CODE_MT7961_1.bin" };
+	b->patchFile = fwImage(names[0]);
+	b->ramFile = fwImage(names[1]);
 	if (!b->patchFile || !b->ramFile) {
-		IOLog("AnathemaWiFi: this build has no MediaTek firmware for 14c3:%04x (build with MT76_FW_DIR)\n", dev);
+		anx_fw_need(names, 2);
+		IOLog("AnathemaWiFi: no MediaTek firmware for 14c3:%04x in this build, nor read from the disk yet\n", dev);
 		delete b;
 		return nullptr;
 	}

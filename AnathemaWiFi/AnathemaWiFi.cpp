@@ -25,6 +25,7 @@
 #include <IOKit/IOLocks.h>
 #include "include/wifi_backend.h"
 #include "src/wpa/wpa.h"
+#include "../shared/fw_file.h"
 #include <sys/random.h>
 
 extern "C" {
@@ -67,6 +68,10 @@ class AnathemaWiFi : public IOEthernetController {
 public:
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
+	bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the card is gone: IOKit calls stop() only once nobody holds the device open any more
+		if (provider == pci && provider->isOpen(this)) provider->close(this);
+		return IOEthernetController::didTerminate(provider, options, defer);
+	}
 	void free() override;
 	bool createWorkLoop() override;
 	IOWorkLoop *getWorkLoop() const override;
@@ -340,6 +345,7 @@ fail:
 	/* IOKit calls no stop() after a failed start(), so run ours: each of its steps looks at what exists (it is
 	 * reached only after the base start, which is all its last step needs) */
 	stop(provider);
+	anxFwAwait(provider, "AnathemaWiFi");   /* if only its firmware was missing, the card is matched again with it */
 	return false;
 }
 
@@ -528,7 +534,7 @@ UInt32 AnathemaWiFi::outputPacket(mbuf_t m, void *)
 		freePacket(m);
 		return kIOReturnOutputDropped;
 	}
-	int r = be->tx(txBuf, len);
+	int r = be->send(txBuf, len);
 	if (r == kWiFiErrBusy) {
 		txStalls++;
 		return kIOReturnOutputStall;     /* the queue keeps the packet; wifiTxSpace() restarts it */
@@ -904,7 +910,7 @@ void AnathemaWiFi::eapolTick(IOTimerEventSource *)
 			memcpy(out + 6, sup.spa, 6);
 			out[12] = 0x88;
 			out[13] = 0x8e;
-			int r = be->tx(out, outLen + 14);
+			int r = be->send(out, outLen + 14);
 			LOG("external supplicant: EAPOL-Key out (%u bytes) through tx(): %d", (unsigned)outLen, r);
 		}
 		if (ev & ANX_WPA_EV_INSTALL_PTK) {

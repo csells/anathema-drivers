@@ -59,6 +59,13 @@ void	qwx_card_leave(struct qwx_softc *);			/* from whatever state auth/assoc/run
 int	qwx_card_key(struct qwx_softc *, int pairwise, uint8_t index, const uint8_t *key, uint8_t len);
 /* FRAME is a whole 802.11 frame without FCS, copied. 0 or an errno (ENOSPC: full) */
 int	qwx_card_tx_mgmt(struct qwx_softc *, const uint8_t *frame, size_t len);
+int	qwx_card_tx_waiting(struct qwx_softc *);
+uint32_t qwx_card_tx_mark(struct qwx_softc *);
+int	qwx_card_tx_before(struct qwx_softc *, uint32_t mark);
+int	qwx_card_tx_take_back(struct qwx_softc *, uint32_t mark, uint64_t at);
+int	qwx_card_tx_doubt(struct qwx_softc *, int keep);
+int	qwx_card_tx_flush(struct qwx_softc *);
+int	qwx_card_tx_null(struct qwx_softc *);
 int	qwx_card_tx_data(struct qwx_softc *, const uint8_t *hdr, size_t hdrlen, const uint8_t *body, size_t bodylen);
 const uint8_t *qwx_card_mac(struct qwx_softc *);
 const char *qwx_card_name(struct qwx_softc *);
@@ -91,6 +98,7 @@ void	qwx_glue_tx_done(void *os);				/* the TX ring has room */
 void	qwx_glue_beacon_miss(void *os);
 void	qwx_glue_reg_changed(void *os);				/* qwx_card_reg_update() has something to do */
 void	qwx_glue_fw_crash(void *os);
+void	qwx_glue_bus_master(void *os);				/* the card is reset: it may use the bus from here on */
 
 #ifdef __cplusplus
 }

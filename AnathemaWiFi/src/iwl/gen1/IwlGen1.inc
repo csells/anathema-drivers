@@ -55,6 +55,7 @@ public:
 	void removeContexts() override;
 	int addStation(bool assoc) override;
 	int addDataQueue() override;
+	bool allocRings() override;
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc) override;
 	void removePairwiseKey() override;
 	void configureTlc() override;
@@ -174,6 +175,15 @@ IwlGen1Backend::~IwlGen1Backend()
 	for (auto &b : paging) freeDma(b);
 }
 
+bool IwlGen1Backend::allocRings()
+{
+	return allocRx() && allocDma(cmdRing, kQueueSize * sizeof(iwl_tfd)) &&
+	    allocDma(dataRing, kQueueSize * sizeof(iwl_tfd)) && allocDma(idleRing, kQueueSize * sizeof(iwl_tfd)) &&
+	    allocDma(kwPage, 4096) && allocDma(scdBc, IWL_GEN1_NUM_QUEUES * TFD_QUEUE_BC_SIZE * 2) &&
+	    allocDma(cmdBuf, kCmdQueueSize * kCmdBufSize) && allocDma(dataBuf, (size_t)kDataQueueSize * kTxBufSize) &&
+	    allocDma(fwBuf, kFwBounce);
+}
+
 /* ---- the firmware file --------------------------------------------------------------------------------------- */
 
 /* fw.c keeps the runtime image only; the INIT image's sections, the paging size and the calibration defaults are
@@ -212,12 +222,12 @@ bool IwlGen1Backend::attach()
 {
 	if (!IwlBackend::attach())
 		return false;
-	for (unsigned i = 0; i < anx_iwl_fw_count; i++)
-		if (!strcmp(anx_iwl_fw_images[i].name, fwName) &&
-		    !parseInit(anx_iwl_fw_images[i].data, anx_iwl_fw_images[i].len)) {
-			LOG("%s: no INIT image", fwName);
-			return false;
-		}
+	const uint8_t *img;
+	size_t imgLen;
+	if (!iwlFile(fwName, &img, &imgLen) || !parseInit(img, imgLen)) {
+		LOG("%s: no INIT image", fwName);
+		return false;
+	}
 	LOG("%s: INIT image of %u sections, paging %u KiB", fwName, nInitSec, pagingSize / 1024);
 	return true;
 }
@@ -303,9 +313,10 @@ bool IwlGen1Backend::nicInit()
 	wr(CSR_HW_IF_CONFIG_REG, cfg);
 
 	/* RX queue 0 (iwm_nic_rx_mq_init): IwlBackend's rings, which rxHandle() serves, programmed by us */
-	if (!rxFree.va && (!allocDma(rxFree, kRxQueueSize * 8) || !allocDma(rxUsed, kRxQueueSize * 4) ||
-	    !allocDma(rxStatus, 64) || !allocDma(rxBufs, (size_t)kRxQueueSize * kRbSize)))
+	if (!allocRings()) {
+		LOG("no memory for the rings");
 		return false;
+	}
 	bzero(rxUsed.va, rxUsed.len);
 	bzero(rxStatus.va, rxStatus.len);
 	rxRead = 0;
@@ -332,11 +343,6 @@ bool IwlGen1Backend::nicInit()
 
 	/* TX (iwm_nic_tx_init): the scheduler off, the keep-warm page, the TFD rings. Queues never enabled point at
 	 * an idle ring. */
-	if (!cmdRing.va && (!allocDma(cmdRing, kQueueSize * sizeof(iwl_tfd)) ||
-	    !allocDma(dataRing, kQueueSize * sizeof(iwl_tfd)) || !allocDma(idleRing, kQueueSize * sizeof(iwl_tfd)) ||
-	    !allocDma(kwPage, 4096) || !allocDma(scdBc, IWL_GEN1_NUM_QUEUES * TFD_QUEUE_BC_SIZE * 2) ||
-	    !allocDma(cmdBuf, kCmdQueueSize * kCmdBufSize) || !allocDma(dataBuf, (size_t)kDataQueueSize * kTxBufSize)))
-		return false;
 	bzero(cmdRing.va, cmdRing.len);
 	bzero(dataRing.va, dataRing.len);
 	bzero(scdBc.va, scdBc.len);
@@ -344,6 +350,7 @@ bool IwlGen1Backend::nicInit()
 	dataQueue = -1;
 	dataQueueOn = false;
 	dataWrite = dataRead = 0;
+	anx_tx_meter_init(&txMeter, kQueueSize - 1);
 	memset(slotRate, kNoRate, sizeof slotRate);
 	if (!grabNic()) {
 		LOG("no access to the NIC for the TX set-up");
@@ -436,8 +443,6 @@ bool IwlGen1Backend::loadImage()
 	const FwSec *sec = initSec;
 	unsigned n = nInitSec, first = 0;
 
-	if (!fwBuf.va && !allocDma(fwBuf, kFwBounce))
-		return false;
 	if (!bootInit) {
 		/* the runtime image as the file has it: CPU1, separator, CPU2 (its paged part stays in host memory) */
 		n = 0;
@@ -483,6 +488,7 @@ void IwlGen1Backend::transStop()
 	stopMaster();
 	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
 	swReset();
+	anaPCIQuiet(pci);
 	alive = false;
 	dataQueueOn = false;
 	IOSimpleLockLock(txLock);
@@ -711,10 +717,11 @@ void IwlGen1Backend::handleTxResp(const uint8_t *p, uint32_t len)
 	slotRate[slot] = kNoRate;
 	/* take the byte-count entries of the frames that are done back (iwm_reset_sched), so that the scheduler never
 	 * plans with an old one. An index outside what is queued is not believed. */
-	uint32_t to = ssn & (kQueueSize - 1);
+	uint32_t to = ssn & (kQueueSize - 1), was = txWaiting();
 	if (((to - dataRead) & (kQueueSize - 1)) <= ((dataWrite - dataRead) & (kQueueSize - 1)))
 		for (; dataRead != to; dataRead = (dataRead + 1) & (kQueueSize - 1))
 			bcPut(kDataQueueId, dataRead, (uint16_t)(1 | kStaId << 12));
+	anx_tx_meter_done(&txMeter, was - txWaiting(), txWaiting(), txProgressMs);
 	bool wake = txFull;
 	txFull = false;
 	IOSimpleLockUnlock(txLock);
@@ -743,7 +750,7 @@ int IwlGen1Backend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrNotUp;
 	}
-	if (((dataWrite + 1) & (kQueueSize - 1)) == dataRead) {
+	if (noRoom(!mgmt && tlcRate)) {
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrBusy;
 	}
@@ -777,6 +784,9 @@ int IwlGen1Backend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t
 	tc->dram_msb_ptr = (uint8_t)(scratch >> 32);
 	uint8_t *mh = b + 4 + sizeof *tc;
 	memcpy(mh, hdr, hdrLen);
+	/* TX_CMD_FLG_SEQ_CTL has the firmware number the frame, but the field's low four bits are the fragment number: with
+	 * anything but 0 there the access point acknowledges the frame and waits for the other pieces for ever */
+	wle16(mh + 22, 0);
 	uint8_t *f = mh + hdrLen;
 	if (pad) { f[0] = 0; f[1] = 0; f += pad; }
 	if (encrypt) {
@@ -793,7 +803,7 @@ int IwlGen1Backend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t
 	putTfd(dataRing, idx, pa, total);
 	bcEntry(kDataQueueId, idx, kStaId, tc->len + (encrypt ? 8 /* MIC */ : 0));
 	if (!txPending())
-		txProgressMs = nowMs();                 /* the watchdog counts from here */
+		anx_tx_meter_begin(&txMeter, txProgressMs = nowMs());   /* the watchdog counts from here as well */
 	dataWrite++;
 	__sync_synchronize();
 	wr(HBUS_TARG_WRPTR, (uint32_t)kDataQueueId << 8 | (dataWrite & (kQueueSize - 1)));
@@ -831,7 +841,7 @@ int IwlGen1Backend::nvmSection(uint16_t sec, uint8_t *out, uint32_t max)
 			len = max - got;
 		memcpy(out + got, r + sizeof *a, len);
 		got += len;
-		if (a->length < kNvmChunk)
+		if (a->length < kNvmChunk || !len)      /* (a length without data behind it would ask for ever) */
 			break;
 	}
 	return (int)got;
