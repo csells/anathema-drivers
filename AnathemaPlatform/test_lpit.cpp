@@ -1,5 +1,6 @@
 #include <initializer_list>
 #include "lpit.h"
+#include "lps0.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,6 +12,19 @@ static void checksum(uint8_t *p, size_t n) {
     p[9] = -sum;
 }
 int main(int argc, char **argv) {
+    for (const char *path : {"\\_SB.LID", "\\_SB.PC00.GFX0", "\\_SB.PC00.RP01.PXSX"})
+        assert(LowPower::devicePath(path, strlen(path)));
+    for (const char *path : {"\\_SB.", "\\_SB..EC", "\\_SB.PC00.", "\\_SB.0", "\\_SB.LONG0", "Reserved"})
+        assert(!LowPower::devicePath(path, strlen(path)));
+    assert(!strcmp(LowPower::target(0, 255, 0, true, 129), "D0/0x81"));
+    assert(!strcmp(LowPower::target(0, 255, 3, false, 0), "D3"));
+    assert(!strcmp(LowPower::target(0, 255, 2, false, 0), "D2"));
+    assert(!strcmp(LowPower::target(0, 255, 0, false, 0), "D0"));
+    assert(!LowPower::target(0, 255, 0, true, 128));
+    assert(!LowPower::target(0, 255, 3, true, 129));
+    assert(!LowPower::target(0, 255, 1, false, 0));
+    assert(!LowPower::target(1, 255, 2, false, 0));
+    assert(!LowPower::target(0, 0, 0, false, 0));
     LowPower::Counter out;
     uint8_t data[36 + 2 * 56] = {'L','P','I','T',sizeof(data)};
     uint8_t *cpu = data + 36, *sys = cpu + 56;

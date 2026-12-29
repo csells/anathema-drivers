@@ -26,6 +26,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <pexpert/pexpert.h>
 #include "acpi_power.h"
 #include "lid.h"
+#include "lps0.h"
 #include "poll_power.h"
 #include "storage_trace.h"
 
@@ -408,6 +409,23 @@ class AnathemaLid : public AnathemaPolled {
     LidState lid;
     bool maySleep, observe;
 
+    // Report only the two-integer _PRW used on this laptop. An advertised
+    // GPE is not necessarily routed, enabled or capable of waking from S0.
+    void describeWake() {
+        OSObject *result = evaluate(device, "_PRW");
+        auto *prw = OSDynamicCast(OSArray, result);
+        if (prw && prw->getCount() == 2) {
+            auto *event = OSDynamicCast(OSNumber, prw->getObject(0));
+            auto *deepest = OSDynamicCast(OSNumber, prw->getObject(1));
+            if (event && deepest && event->unsigned64BitValue() <= 255 && deepest->unsigned64BitValue() <= 5) {
+                setProperty("AnathemaLid wake GPE", event);
+                setProperty("AnathemaLid deepest S-state", deepest);
+                setProperty("AnathemaLid has PSW", device->validateObject("_PSW") == kIOReturnSuccess);
+            }
+        }
+        OSSafeReleaseNULL(result);
+    }
+
     void poll(bool resumed) override {
         if (resumed) setProperty("AnathemaLid valid", false);
         uint64_t open = 0;
@@ -452,12 +470,13 @@ public:
         if (!device || !AnathemaPolled::start(provider)) return false;
         // In observation mode even a machine booted with its lid shut must
         // not receive clamshell properties, resources or power notifications.
+        if (getProperty("AnathemaLidWakeInfo") == kOSBooleanTrue) describeWake();
         observe = getProperty("AnathemaLidObserveOnly") == kOSBooleanTrue;
         setProperty("AnathemaLid observing", observe);
         setProperty("AnathemaLid valid", false);
         setProperty("AnathemaLid errors", (unsigned)0, 32);
         // The root domain hears of the lid and decides whether a closed one sleeps the machine, unless boot-arg
-        // anlid_sleep=0 keeps it out. Where there is no S3, macOS only turns the display off until the lid opens.
+        // anlid_sleep=0 keeps it out. Display and system sleep also depend on the active power policy.
         uint32_t on = 1;
         PE_parse_boot_argn("anlid_sleep", &on, sizeof(on));
         maySleep = on;
@@ -670,26 +689,70 @@ public:
 OSDefineMetaClassAndStructors(AnathemaPanel, IOService)
 
 // The Intel power engine lists the firmware entry points for low-power S0.
-// Query function zero only. Some of the other functions switch device power.
+// Only query capabilities and device constraints. The other functions can
+// switch device power and require a complete quiesce and restore sequence.
 #include "lpit.h"
 
 class AnathemaLowPower : public IOService {
     OSDeclareDefaultStructors(AnathemaLowPower)
     IOMemoryMap *counterMap;
 
-    void functions(IOACPIPlatformDevice *device, const uint8_t *uuid, unsigned revision, const char *key) {
+    static OSObject *query(IOACPIPlatformDevice *device, const uint8_t *uuid, unsigned revision, bool devices) {
         OSObject *args[] = { OSData::withBytes(uuid, 16), OSNumber::withNumber(revision, 32),
-                             OSNumber::withNumber(0ULL, 32), OSArray::withCapacity(1) };
-        if (args[0] && args[1] && args[2] && args[3]) {
-            OSObject *result = evaluate(device, "_DSM", args, 4);
-            if (OSData *mask = OSDynamicCast(OSData, result)) {
-                unsigned n = mask->getLength();
-                if (n && n <= 8)
-                    setProperty(key, LowPower::little((const uint8_t *)mask->getBytesNoCopy(), n), 64);
-            }
-            OSSafeReleaseNULL(result);
-        }
+                             OSNumber::withNumber(devices ? 1ULL : 0ULL, 32), OSArray::withCapacity(1) };
+        OSObject *result = nullptr;
+        if (args[0] && args[1] && args[2] && args[3]) result = evaluate(device, "_DSM", args, 4);
         for (auto &arg : args) OSSafeReleaseNULL(arg);
+        return result;
+    }
+
+    uint64_t functions(IOACPIPlatformDevice *device, const uint8_t *uuid, unsigned revision, const char *key) {
+        uint64_t supported = 0;
+        OSObject *result = query(device, uuid, revision, false);
+        if (OSData *mask = OSDynamicCast(OSData, result)) {
+            unsigned n = mask->getLength();
+            if (n && n <= 8) {
+                supported = LowPower::little((const uint8_t *)mask->getBytesNoCopy(), n);
+                setProperty(key, supported, 64);
+            }
+        }
+        OSSafeReleaseNULL(result);
+        return supported;
+    }
+
+    // The P1 describes a device as (namespace path, enabled, (0, (0xff,
+    // minimum D-state [, function state]))). These are requirements, never
+    // evidence that any of the devices has actually reached its target.
+    static bool constraints(OSArray *rows, OSDictionary *targets) {
+        if (!rows || !targets || !rows->getCount() || rows->getCount() > 120) return false;
+        for (unsigned i = 0; i < rows->getCount(); ++i) {
+            auto *row = OSDynamicCast(OSArray, rows->getObject(i));
+            if (!row || row->getCount() != 3) return false;
+            auto *name = OSDynamicCast(OSString, row->getObject(0));
+            auto *enabled = OSDynamicCast(OSNumber, row->getObject(1));
+            if (!name || !enabled || enabled->unsigned64BitValue() > 1) return false;
+            if (!enabled->unsigned64BitValue()) continue;
+            auto *group = OSDynamicCast(OSArray, row->getObject(2));
+            if (!group || group->getCount() != 2) return false;
+            auto *zero = OSDynamicCast(OSNumber, group->getObject(0));
+            auto *rule = OSDynamicCast(OSArray, group->getObject(1));
+            if (!zero || !rule || rule->getCount() < 2 || rule->getCount() > 3) return false;
+            auto *scope = OSDynamicCast(OSNumber, rule->getObject(0));
+            auto *state = OSDynamicCast(OSNumber, rule->getObject(1));
+            bool hasFunction = rule->getCount() == 3;
+            auto *function = hasFunction ? OSDynamicCast(OSNumber, rule->getObject(2)) : nullptr;
+            if (!scope || !state || (hasFunction && !function)) return false;
+            auto *label = LowPower::target(zero->unsigned64BitValue(), scope->unsigned64BitValue(),
+                state->unsigned64BitValue(), hasFunction, function ? function->unsigned64BitValue() : 0);
+            const char *path = name->getCStringNoCopy();
+            if (!label || !LowPower::devicePath(path, name->getLength()) || targets->getObject(path)) return false;
+            OSString *value = OSString::withCString(label);
+            if (!value) return false;
+            bool added = targets->setObject(path, value);
+            value->release();
+            if (!added) return false;
+        }
+        return targets->getCount() > 0;
     }
 
 public:
@@ -704,7 +767,7 @@ public:
             !IOService::start(provider)) return false;
         const uint8_t intel[] = {0xa0,0x40,0xeb,0xc4,0xd2,0x6c,0xe2,0x11,0xbc,0xfd,0x08,0x00,0x20,0x0c,0x9a,0x66};
         const uint8_t ms[] = {0x56,0x0d,0xe0,0x11,0x64,0xce,0xce,0x47,0x83,0x7b,0x1f,0x89,0x8f,0x9a,0xa4,0x61};
-        functions(d, intel, 1, "Anathema LPS0 functions");
+        uint64_t mask = functions(d, intel, 1, "Anathema LPS0 functions");
         functions(d, ms, 0, "Anathema LPS0 MS functions");
 
         const OSData *table = d->getACPITableData("LPIT");
@@ -712,6 +775,15 @@ public:
         const auto *data = table ? (const uint8_t *)table->getBytesNoCopy() : nullptr;
         if (data && LowPower::counter(data, table->getLength(), counter) &&
             LowPower::supported(data, table->getLength(), counter)) {
+            if ((mask & 3) == 3) {
+                OSObject *result = query(d, intel, 1, true);
+                auto *targets = OSDictionary::withCapacity(32);
+                bool valid = constraints(OSDynamicCast(OSArray, result), targets);
+                if (valid) valid = setProperty("Anathema device targets", targets);
+                setProperty("Anathema targets valid", valid);
+                OSSafeReleaseNULL(targets);
+                OSSafeReleaseNULL(result);
+            }
             IOMemoryDescriptor *desc = IOMemoryDescriptor::withAddressRange(counter.address, sizeof(uint32_t),
                 kIODirectionIn | kIOMemoryMapperNone, nullptr);
             if (desc) {
