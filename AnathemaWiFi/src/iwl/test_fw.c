@@ -18,7 +18,7 @@ static size_t sec(uint8_t *b, size_t o, uint32_t addr, uint32_t bytes)
 
 int main(int argc, char **argv)
 {
-	static uint8_t b[512];
+	static uint8_t b[4096];
 	struct iwl_fw fw;
 	size_t o;
 
@@ -32,6 +32,27 @@ int main(int argc, char **argv)
 	assert(iwl_fw_parse(b, o, &fw) == IWL_FW_OK);
 	assert(fw.ver == 77 && fw.n_rt == 3 && fw.n_lmac == 1 && fw.n_umac == 1 && fw.n_paging == 1);
 	assert(fw.rt[0].addr == 0x1000 && fw.rt[0].len == 5 && fw.rt[2].addr == 0x3000);
+
+	/* as many sections as the BE200's file has, and more of one part than the device's table holds */
+	static const struct { unsigned lmac, umac, paging; int r; } many[] = {
+		{ 29, 19, 22, IWL_FW_OK }, { 64, 1, 1, IWL_FW_OK }, { 65, 1, 1, IWL_FW_SECTIONS }, { 1, 65, 1, IWL_FW_SECTIONS },
+		{ 1, 1, 65, IWL_FW_SECTIONS }, { 40, 30, 27, IWL_FW_SECTIONS } };
+	for (unsigned k = 0; k < sizeof many / sizeof many[0]; k++) {
+		size_t q = 88;
+		for (unsigned i = 0; i < many[k].lmac; i++) q = sec(b, q, 0x1000, 8);
+		q = sec(b, q, IWL_SEP_CPU1_CPU2, 4);
+		for (unsigned i = 0; i < many[k].umac; i++) q = sec(b, q, 0x2000, 8);
+		q = sec(b, q, IWL_SEP_PAGING, 4);
+		for (unsigned i = 0; i < many[k].paging; i++) q = sec(b, q, 0x3000, 8);
+		assert(q <= sizeof b && iwl_fw_parse(b, q, &fw) == many[k].r);
+		if (many[k].r == IWL_FW_OK)
+			assert(fw.n_lmac == many[k].lmac && fw.n_umac == many[k].umac && fw.n_paging == many[k].paging);
+	}
+	o = sec(b, 88, 0x1000, 5);
+	o = sec(b, o, IWL_SEP_CPU1_CPU2, 4);
+	o = sec(b, o, 0x2000, 8);
+	o = sec(b, o, IWL_SEP_PAGING, 4);
+	o = sec(b, o, 0x3000, 8);
 
 	assert(iwl_fw_parse(b, 87, &fw) == IWL_FW_SHORT);
 	assert(iwl_fw_parse(b, 88 + 10, &fw) == IWL_FW_TLV);       /* TLV runs past the end */

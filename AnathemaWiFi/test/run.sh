@@ -70,6 +70,10 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_header"
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_bounds.cpp $O -o "$t/test_bounds"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_bounds"
+# the registers of the two transports that boot the AX210's way
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_transport.cpp $O -o "$t/test_transport"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_transport"
 # the tester report: no names, no addresses
 sh test/test_report.sh
 # Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)

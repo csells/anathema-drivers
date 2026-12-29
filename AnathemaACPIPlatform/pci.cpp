@@ -1,6 +1,8 @@
 // PCI configuration access and the PCI root bridge. Copyright Anathema.
 #include "anacpi.h"
 #include "ranges.h"
+#include "lynx_gpu.h"
+#include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -145,6 +147,12 @@ bool AnathemaPCIRoot::start(IOService *provider) {
     UInt32 bbn = 0;
     if (nub->evaluateInteger("_BBN", &bbn) != kIOReturnSuccess) bbn = 0;
     firstBus = bbn; lastBus = 0xff;
+    int opt = 0;
+    lynxGPUState = LynxGPU::Normal;
+    if (bbn == 0 && PE_parse_boot_argn("lynx_nodgpu", &opt, sizeof(opt)) && opt == 1) {
+        lynxGPUState = LynxGPU::Check;
+        kprintf("AnathemaPCIRoot: lynx_nodgpu=1 checking 01:00.0 during PCI enumeration\n");
+    }
     ioSpace = (IODeviceMemory *)AnathemaIOSpace::create();
     if (!ioSpace) return false;
     if (!super::start(provider)) { kprintf("AnathemaPCIRoot: start failed\n"); return false; }
@@ -374,10 +382,21 @@ IOPCIAddressSpace AnathemaPCIRoot::getBridgeSpace(void) {
     return space;
 }
 
+static void reportLynxGPU(bool excluded) {
+    kprintf("AnathemaPCIRoot: lynx_nodgpu 01:00.0 %s\n",
+            excluded ? "excluded 10de:28b9 (Intel VGA active)" : "kept (identity or display state mismatch)");
+}
+
 #define ADDR(s, off) (s).es.busNum, (s).es.deviceNum, (s).es.functionNum, ((s).es.registerNumExtended << 8 | (off))
-UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfc), 32); }
-UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfe), 16); }
-UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  { return anacpiConfigRead(ADDR(s, o), 8); }
+UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) {
+    return LynxGPU::configRead(lynxGPUState, ADDR(s, o & 0xfc), 32, anacpiConfigRead, reportLynxGPU);
+}
+UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) {
+    return LynxGPU::configRead(lynxGPUState, ADDR(s, o & 0xfe), 16, anacpiConfigRead, reportLynxGPU);
+}
+UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  {
+    return LynxGPU::configRead(lynxGPUState, ADDR(s, o), 8, anacpiConfigRead, reportLynxGPU);
+}
 void AnathemaPCIRoot::configWrite32(IOPCIAddressSpace s, UInt8 o, UInt32 d) { anacpiConfigWrite(ADDR(s, o & 0xfc), d, 32); }
 void AnathemaPCIRoot::configWrite16(IOPCIAddressSpace s, UInt8 o, UInt16 d) { anacpiConfigWrite(ADDR(s, o & 0xfe), d, 16); }
 void AnathemaPCIRoot::configWrite8(IOPCIAddressSpace s, UInt8 o, UInt8 d)   { anacpiConfigWrite(ADDR(s, o), d, 8); }

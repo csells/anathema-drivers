@@ -35,6 +35,10 @@ static const struct iwl_pci_dev iwl_pci_devs[] = {
 	{ 0x7a70, IWL_GEN3, 1, IWL_LTR_DELAY_2500US, 1, 0, 77, 12000, IWL_DEV_IMR },
 	{ 0x7e40, IWL_GEN3, 1, IWL_LTR_DELAY_NONE,   0, 0, 89, 0, IWL_DEV_MLD },
 	{ 0x2729, IWL_GEN3, 1, IWL_LTR_DELAY_NONE,   0, 0, 89, 0, IWL_DEV_MLD },
+	/* Wi-Fi 7: the discrete BE200 (cfg/bz.c: iwl_gl_trans_cfg, MAC "Gl" with the FM radio). Of the commands this backend
+	 * sends, API 90 takes the versions Ma's 89 does, but for PHY_CONTEXT_CMD (IwlBackend::phyCmdVersion). Driven
+	 * like the others, at 802.11a/g rates: nothing here of 802.11be, wide channels or 6 GHz */
+	{ 0x272b, IWL_GEN3, 0, IWL_LTR_DELAY_NONE,   1, 0, 90, 12000, IWL_DEV_MLD | IWL_DEV_BZ },
 	/* the 9000 family (cfg/9000.c, all that pcie/drv.c lists): the 9260 card, and the CNVi of Cannon/Whiskey/Coffee
 	 * Lake (9df0, a370) and Gemini Lake (30dc, 31dc) with a 9560, 9462 or 9461 radio module */
 	{ 0x2526, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 46, 0, 0 },
@@ -108,20 +112,37 @@ static size_t fwname_pre(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t 
 	case IWL_MAC_TYPE_MA:
 		mac = "ma";                     /* by step: linux-firmware has ma-b0 */
 		break;
+	case IWL_MAC_TYPE_GL:
+		mac = "gl";                     /* by step: linux-firmware has gl-c0 */
+		break;
 	default:
 		return 0;
 	}
 	/* the MAC must be one of the row's transport generation */
 	if ((d->gen == IWL_GEN3) != (IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_SO ||
 	    IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_SOF || IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_TY ||
-	    IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_MA))
+	    IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_MA || IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_GL))
 		return 0;
-	/* the file's API version and the row's commands go together: Ma only with an MLD row, So/Ty only without */
-	if (d->gen == IWL_GEN3 && (IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_MA) != ((d->flags & IWL_DEV_MLD) != 0))
+	/* a transport of its own, and its own radio */
+	if ((IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_GL) != ((d->flags & IWL_DEV_BZ) != 0) ||
+	    (IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_GL) != (IWL_HW_RFID_TYPE(hw_rf_id) == IWL_RF_TYPE_FM))
+		return 0;
+	/* the file's API version and the row's commands go together: Ma and Gl only with an MLD row, So/Ty only without */
+	if (d->gen == IWL_GEN3 && (IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_MA || IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_GL) !=
+	    ((d->flags & IWL_DEV_MLD) != 0))
 		return 0;
 	o = put(buf, len, 0, "iwlwifi-");
 	if (!mac) {
 		o = put(buf, len, o, "cc-a0");
+	} else if (d->flags & IWL_DEV_BZ) {
+		/* the radio by its own step */
+		char rfstep[2] = { (char)('a' + IWL_HW_RFID_STEP(hw_rf_id)), 0 };
+		o = put(buf, len, o, mac);
+		o = put(buf, len, o, "-");
+		o = put(buf, len, o, step);
+		o = put(buf, len, o, IWL_HW_RFID_IS_CDB(hw_rf_id) ? "-fm4-" : "-fm-");
+		o = put(buf, len, o, rfstep);
+		o = put(buf, len, o, "0");
 	} else {
 		/* the radio module behind the CNVi: HR (AX201, AX101, AX203) runs "hr-b0" firmware whatever its step,
 		 * JF (9560, 9462, 9461; with the 22000 MACs) "jf-b0". There both are one firmware build, with the same
@@ -158,13 +179,13 @@ const char *iwl_fw_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint3
 	return buf;
 }
 
-/* the platform NVM file (iwl_pnvm_get_from_fs: "<fwname_pre>.pnvm"); only the AX210 generation with the GF radio
- * takes it from a file (iwl_select_pnvm_source), others have none */
+/* the platform NVM file (iwl_pnvm_get_from_fs: "<fwname_pre>.pnvm"); only the AX210 generation with the GF radio and
+ * the BE200 take it from a file (iwl_select_pnvm_source), others have none */
 const char *iwl_pnvm_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t hw_rf_id, char *buf, size_t len)
 {
 	size_t o = fwname_pre(d, hw_rev, hw_rf_id, buf, len);
 
-	if (!o || d->gen != IWL_GEN3 || IWL_HW_RFID_TYPE(hw_rf_id) != IWL_RF_TYPE_GF)
+	if (!o || d->gen != IWL_GEN3 || (IWL_HW_RFID_TYPE(hw_rf_id) != IWL_RF_TYPE_GF && IWL_HW_RFID_TYPE(hw_rf_id) != IWL_RF_TYPE_FM))
 		return NULL;
 	put(buf, len, o, ".pnvm");
 	return buf;
@@ -192,6 +213,8 @@ const char *iwl_dev_name(uint16_t device, uint16_t subdevice, uint32_t hw_rf_id)
 		return "Killer Wireless-AC 1550i";
 	if (device == 0x2723)
 		return "Intel Wi-Fi 6 AX200";
+	if (device == 0x272b)
+		return "Intel Wi-Fi 7 BE200";
 	if (rf == IWL_RF_TYPE_JF2)
 		return IWL_SUBDEVICE_RF_ID(subdevice) == IWL_RF_ID_JF ? "Intel Wireless-AC 9560" : "Intel Wireless-AC 9260";
 	if (rf == IWL_RF_TYPE_JF1)

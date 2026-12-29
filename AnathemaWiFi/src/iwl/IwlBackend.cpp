@@ -499,6 +499,12 @@ public:
 	void gen3StopHandshake();
 	/* firmware with the MLD API only (the Ma parts): gen3/IwlMld.inc */
 	bool mld;
+	/* the BE200's transport: gen3's boot with other registers (IWL_DEV_BZ) */
+	bool bz;
+	uint32_t swErrCause() const { return bz ? MSIX_HW_INT_CAUSES_REG_SW_ERR_BZ : MSIX_HW_INT_CAUSES_REG_SW_ERR; }
+	bool activateMac();
+	void giveRx();
+	uint8_t phyCmdVersion() const;
 	int mldMacConfig(uint32_t action, bool assoc);
 	int mldLinkConfig(uint32_t action, uint32_t changes, bool active);
 	int mldStaConfig(bool assoc);
@@ -515,6 +521,7 @@ IwlBackend::IwlBackend(IOService *o, IOPCIDevice *p, WiFiBackendClient *c, const
 {
 	gen3 = dev->gen == IWL_GEN3;
 	mld = (dev->flags & IWL_DEV_MLD) != 0;
+	bz = (dev->flags & IWL_DEV_BZ) != 0;
 	cmdQueueSize = gen3 ? 128 : kCmdQueueSize;
 	memset(&fw, 0, sizeof fw);
 	memset(bss, 0, sizeof bss);
@@ -534,13 +541,14 @@ bool IwlBackend::poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us)
 /* peripheral registers need the MAC awake (iwl_trans_pcie_grab_nic_access) */
 bool IwlBackend::grabNic()
 {
-	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
-	return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 15000);
+	const uint32_t ready = bz ? CSR_GP_CNTRL_REG_FLAG_MAC_STATUS : CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY;
+	setBit(CSR_GP_CNTRL, bz ? CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ : CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+	return poll(CSR_GP_CNTRL, ready, ready, 15000);
 }
 
 void IwlBackend::releaseNic()
 {
-	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~(bz ? CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ : CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ));
 }
 
 void IwlBackend::wrPrph(uint32_t a, uint32_t v)
@@ -570,13 +578,20 @@ void IwlBackend::setPrph(uint32_t a, uint32_t set, uint32_t clear)
 
 /* ---- bring-up and stop of the chip, the order of iwl_trans_pcie_start_hw / _stop_device ------------------- */
 
-/* INIT_DONE, then the MAC clock (iwl_trans_activate_nic) */
+/* INIT_DONE, then the MAC clock (iwl_trans_activate_nic, iwl_finish_nic_init) */
+bool IwlBackend::activateMac()
+{
+	const uint32_t ready = bz ? CSR_GP_CNTRL_REG_FLAG_MAC_STATUS : CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY;
+	setBit(CSR_GP_CNTRL, bz ? CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ | CSR_GP_CNTRL_REG_FLAG_MAC_INIT :
+	    CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+	return poll(CSR_GP_CNTRL, ready, ready, 25000);
+}
+
 bool IwlBackend::wakeMac()
 {
 	if (dev->bisr_workaround)
 		IOSleep(2);                     /* AX200: let the TOP FSM leave the reset */
-	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
-	return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000);
+	return activateMac();
 }
 
 /* the device takes 5 ms to come out of a software reset (iwl_trans_pcie_sw_reset, iwx_sw_reset): what is written to
@@ -587,8 +602,13 @@ void IwlBackend::swReset()
 	inReset = true;
 	if (wl && target)
 		wl->runAction([](OSObject *, void *, void *, void *, void *) -> IOReturn { return kIOReturnSuccess; }, target);
-	setBit(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
-	IOSleep(6);
+	if (bz) {
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BZ_SW_RESET);
+		IOSleep(20);
+	} else {
+		setBit(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
+		IOSleep(6);
+	}
 	inReset = false;
 }
 
@@ -656,6 +676,13 @@ void IwlBackend::stopRxDma()
 /* iwl_pcie_apm_stop_master */
 void IwlBackend::stopMaster()
 {
+	if (bz) {
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_REQ);
+		if (!poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS, CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS, 100))
+			LOG("the bus master did not stop");
+		IOSleep(10);
+		return;
+	}
 	setBit(CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
 	if (!poll(CSR_RESET, CSR_RESET_REG_FLAG_MASTER_DISABLED, CSR_RESET_REG_FLAG_MASTER_DISABLED, 100))
 		LOG("the bus master did not stop");
@@ -675,8 +702,7 @@ bool IwlBackend::readRfId()
 	}
 	if (dev->bisr_workaround)
 		IOSleep(2);
-	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
-	if (!poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000))
+	if (!activateMac())
 		LOG("MAC clock not ready at probe (GP_CNTRL 0x%08x)", rd(CSR_GP_CNTRL));
 	rfId = rd(CSR_HW_RF_ID);
 	if (!IWL_HW_RFID_TYPE(rfId))
@@ -783,7 +809,7 @@ bool IwlBackend::allocRings()
 {
 	return allocRx() && allocDma(cmdTfd, cmdQueueSize * sizeof(iwl_tfh_tfd)) &&
 	    allocDma(cmdBuf, (size_t)cmdQueueSize * kCmdBufSize) &&
-	    allocDma(dataTfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) && allocDma(dataBc, 4096) &&
+	    allocDma(dataTfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) && allocDma(dataBc, bz ? TFD_QUEUE_BC_SIZE_GEN3_BZ * 2 : 4096) &&
 	    allocDma(dataBuf, (size_t)kDataQueueSize * kTxBufSize);
 }
 
@@ -1050,11 +1076,12 @@ void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 	for (int i = 0; i < 48; i++)
 		wr8(CSR_MSIX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
 	uint32_t fh = rd(CSR_MSIX_FH_INT_CAUSES_AD), hw = rd(CSR_MSIX_HW_INT_CAUSES_AD);
-	if ((hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) || (fh & MSIX_FH_INT_CAUSES_FH_ERR))
+	const uint32_t errs = swErrCause() | MSIX_HW_INT_CAUSES_REG_HW_ERR;
+	if ((hw & errs) || (fh & MSIX_FH_INT_CAUSES_FH_ERR))
 		LOG("causes from before the reset: hw 0x%08x, fh 0x%08x", hw, fh);
 	wr(CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_FH_ERR);
-	wr(CSR_MSIX_HW_INT_CAUSES_AD, MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
-	hwErrOn = hwOn & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
+	wr(CSR_MSIX_HW_INT_CAUSES_AD, errs);
+	hwErrOn = hwOn & errs;
 	wr(CSR_MSIX_FH_INT_MASK_AD, ~fhOn);
 	wr(CSR_MSIX_HW_INT_MASK_AD, ~hwOn);
 }
@@ -1063,17 +1090,19 @@ void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
  * (iwl_enable_fw_load_int_ctx_info) and the rest after it */
 void IwlBackend::watchErrors()
 {
-	hwErrOn = MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR;
+	hwErrOn = swErrCause() | MSIX_HW_INT_CAUSES_REG_HW_ERR;
 	wr(CSR_MSIX_HW_INT_MASK_AD, rd(CSR_MSIX_HW_INT_MASK_AD) & ~hwErrOn);
 }
 
 /* the card's address: CSR strap, else OTP (iwl_set_hw_address_from_csr); bytes 3..0 in the first word */
 void IwlBackend::readMac()
 {
-	uint32_t a0 = rd(CSR_MAC_ADDR0_STRAP), a1 = rd(CSR_MAC_ADDR1_STRAP);
-	if ((!a0 && !a1) || (a0 == 0xffffffff)) {
-		a0 = rd(CSR_MAC_ADDR0_OTP);
-		a1 = rd(CSR_MAC_ADDR1_OTP);
+	const uint32_t to = bz ? CSR_BZ_MAC_ADDR - CSR_MAC_ADDR0_OTP : 0;       /* the same four words elsewhere */
+	uint32_t a0 = rd(CSR_MAC_ADDR0_STRAP + to), a1 = rd(CSR_MAC_ADDR1_STRAP + to);
+	/* by the first word alone: the BE200 has the second one where apmInit() sets a bit (CSR_GIO_REG) */
+	if (!a0 || a0 == 0xffffffff) {
+		a0 = rd(CSR_MAC_ADDR0_OTP + to);
+		a1 = rd(CSR_MAC_ADDR1_OTP + to);
 	}
 	permMac[0] = a0 >> 24; permMac[1] = a0 >> 16; permMac[2] = a0 >> 8; permMac[3] = a0; permMac[4] = a1 >> 8;
 	permMac[5] = a1;
@@ -1136,7 +1165,7 @@ void IwlBackend::transStop()
 	releaseNic();
 	stopMaster();
 	swReset();
-	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~(bz ? CSR_GP_CNTRL_REG_FLAG_MAC_INIT : CSR_GP_CNTRL_REG_FLAG_INIT_DONE));
 	anaPCIQuiet(pci);
 	alive = false;
 	IOSimpleLockLock(txLock);
@@ -1189,7 +1218,7 @@ void IwlBackend::rxHandle()
 	}
 	if (n) {
 		__sync_synchronize();
-		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
+		giveRx();
 	}
 }
 
@@ -1218,7 +1247,7 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 		imlDone = true;
 	fhCauses(fh);
 	if (hw & MSIX_HW_INT_CAUSES_REG_ALIVE)
-		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());   /* the RFH is configured now: restock (rx.c) */
+		giveRx();                       /* the RFH is configured now: restock (rx.c) */
 	if ((hw & hwErrOn) || (fh & MSIX_FH_INT_CAUSES_FH_ERR)) {
 		LOG("firmware error (hw causes 0x%08x, fh causes 0x%08x)", hw, fh);
 		fwDead = true;
@@ -2043,9 +2072,10 @@ int IwlBackend::fwInit()
 	iwl_bt_coex_cmd bt = { BT_COEX_WIFI, 0 };
 	iwl_soc_configuration_cmd soc = { SOC_CONFIG_CMD_FLAGS_DISCRETE, 0 };
 	if (dev->integrated) {
-		soc.flags = ((uint32_t)dev->ltr_delay << 2 & SOC_FLAGS_LTR_APPLY_DELAY_MASK) |
-		    (dev->low_latency_xtal ? SOC_CONFIG_CMD_FLAGS_LOW_LATENCY : 0);
+		soc.flags = (uint32_t)dev->ltr_delay << 2 & SOC_FLAGS_LTR_APPLY_DELAY_MASK;
 	}
+	if (dev->low_latency_xtal)
+		soc.flags |= SOC_CONFIG_CMD_FLAGS_LOW_LATENCY;
 	soc.latency = dev->xtal_latency;                /* 0 on the AX200; the AX210 (discrete) has 500 us */
 	iwl_device_power_cmd pw = { 0, 0 };
 	iwl_scan_config_v5 sc;
@@ -2415,6 +2445,15 @@ int IwlBackend::finishScan(uint64_t scanStart)
  * iwx_phy_ctxt_update). RLC_CONFIG_CMD then says which antennas to receive on and how many chains to keep on
  * (iwx_phy_send_rlc, iwl_mvm_phy_send_rlc); without it the firmware is never told. As iwlmvm does for a one-stream
  * link: every chain the card has, all the time, so it can combine them (maximum ratio combining); iwx keeps one on. */
+/* Version 5 (the BE200's -90) has the second 160 MHz half of a 320 MHz channel in the word that is reserved in version 4,
+ * version 6 also the punctured parts of the channel: all zero for what we join, so the bytes are the same. A version
+ * nobody has read about is sent as 4, for the firmware to refuse. */
+uint8_t IwlBackend::phyCmdVersion() const
+{
+	const uint8_t v = iwl_fw_cmd_version(&fw, LONG_GROUP, PHY_CONTEXT_CMD, 4);
+	return v == 5 || v == 6 ? v : 4;
+}
+
 int IwlBackend::addPhyContext(uint8_t channel)
 {
 	int r;
@@ -2428,7 +2467,7 @@ int IwlBackend::addPhyContext(uint8_t channel)
 	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
 	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
 	phy.lmac_id = 0;                        /* the only one, but for CDB parts (AX411), which we do not drive */
-	if ((r = sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy))) return r;
+	if ((r = sendCmd(PHY_CONTEXT_CMD, phyCmdVersion(), &phy, sizeof phy))) return r;
 	phyAdded = true;
 	phyChannel = channel;
 	return sendRlc();
@@ -2457,7 +2496,7 @@ void IwlBackend::removePhyContext()
 	phy.ci.band = phyChannel <= 14 ? PHY_BAND_24 : PHY_BAND_5;
 	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
 	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
-	sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy);
+	sendCmd(PHY_CONTEXT_CMD, phyCmdVersion(), &phy, sizeof phy);
 	phyAdded = false;
 }
 
@@ -2473,7 +2512,7 @@ int IwlBackend::movePhyContext(uint8_t channel)
 	phy.ci.band = channel <= 14 ? PHY_BAND_24 : PHY_BAND_5;
 	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
 	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
-	int r = sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy);
+	int r = sendCmd(PHY_CONTEXT_CMD, phyCmdVersion(), &phy, sizeof phy);
 	if (r) return r;
 	phyChannel = channel;
 	return sendRlc();

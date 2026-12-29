@@ -58,7 +58,8 @@ static void fromMemory(IwlBackend *b)
 	for (unsigned k = 0; k < 4000; k++) {
 		uint32_t fill = k < 3 ? 0xffffffff : rand();
 		for (uint32_t i = 0; i < N; i++) {
-			if (b->gen3) ((iwl_rx_completion_desc *)b->rxUsed.va)[i].rbid = (uint16_t)(k < 3 ? 0xffff : rand());
+			if (b->bz) ((iwl_rx_completion_desc_bz *)b->rxUsed.va)[i].rbid = (uint16_t)(k < 3 ? 0xffff : rand());
+			else if (b->gen3) ((iwl_rx_completion_desc *)b->rxUsed.va)[i].rbid = (uint16_t)(k < 3 ? 0xffff : rand());
 			else ((uint32_t *)b->rxUsed.va)[i] = k < 3 ? 0xffffffff : rand();
 		}
 		((iwl_rb_status *)b->rxStatus.va)->closed_rb_num = (uint16_t)fill;

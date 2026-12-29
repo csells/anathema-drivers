@@ -23,6 +23,16 @@ Logs the codec, every jack with its DAC or ADC, plugs going in and out, and each
 
 Build into the stick: `M27_HDA=1` with `70-stick.sh` or `70-stick-portable.sh` (off by default).
 
+A laptop whose speakers hang on two TI TAS2781 amplifiers (ACPI `TIAS2781`) needs `AnathemaTAS` beside it: that driver
+loads the amplifiers over I2C and switches them on while the output here runs (`shared/speakers.h`). It needs TI's two
+files in `/private/var/db/anathema/firmware`; `anathema-core firmware` downloads them under TI's licence. The headphone path is independent of the
+amplifier firmware. The driver does not read factory speaker calibration. Physical output on the P1 is unverified.
+Use `antas=0` to leave the amplifiers off.
+
+On the ThinkPad P1 Gen 7 the ALC287 codec replay selected the headphone pin 0x21 and the external microphone
+pin 0x19. Linux reported two digital microphones in NHLT and a separate DMIC Raw capture device on the Intel
+SOF audio DSP. This HDA driver does not implement that digital microphone route.
+
 Not done: sleep/wake, HDMI/DisplayPort audio (needs a graphics driver to power the display codec), front panels that
 need their own jack logic, more than one codec, compressed S/PDIF.
 

@@ -28,6 +28,23 @@
 
 /* the UMAC's peripheral registers are 0x300000 higher than on the 22000 family (umac_prph_offset) */
 #define IWL_GEN3_UMAC_PRPH_OFFSET       0x300000
+/* IWL_DEVICE_FAMILY_BZ: what the AX210 has in CSR_RESET and in other bits of CSR_GP_CNTRL, and its own places for the
+ * start of the firmware, the doorbell, the receive ring's write index and the card's address (iwl-csr.h, pcie/trans.c,
+ * pcie/trans-gen2.c, pcie/rx.c and cfg/bz.c of Linux 6.12) */
+#define CSR_GP_CNTRL_REG_FLAG_MAC_INIT                  IWL_BIT(6)
+#define CSR_GP_CNTRL_REG_FLAG_ROM_START                 IWL_BIT(7)
+#define CSR_GP_CNTRL_REG_FLAG_MAC_STATUS                IWL_BIT(20)
+#define CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ         IWL_BIT(21)
+#define CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS IWL_BIT(28)
+#define CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_REQ    IWL_BIT(29)
+#define CSR_GP_CNTRL_REG_FLAG_BZ_SW_RESET               IWL_BIT(31)
+#define CSR_FUNC_SCRATCH                0x02c
+#define CSR_FUNC_SCRATCH_INIT_VALUE     0x01010101
+#define CSR_DOORBELL_VECTOR             0x130
+#define CSR_BZ_MAC_ADDR                 0x030   /* the four words that CSR_MAC_ADDR0_OTP begins on the others */
+#define MSIX_HW_INT_CAUSES_REG_SW_ERR_BZ IWL_BIT(5)
+#define HBUS_TARG_WRPTR_RX_Q0           (512u << 16)
+#define TFD_QUEUE_BC_SIZE_GEN3_BZ       (1024 * 4)      /* entries */
 #define UREG_DOORBELL_TO_ISR6           0xa05c04
 #define UREG_DOORBELL_TO_ISR6_RESET_HANDSHAKE (IWL_BIT(0) | IWL_BIT(1))
 #define UREG_DOORBELL_TO_ISR6_PNVM      IWL_BIT(20)
@@ -121,6 +138,9 @@ static_assert(sizeof(struct iwl_context_info_v2) == 104, "context info layout");
 /* receive: a free buffer (the tag is our 1-based id) and a filled one */
 struct iwl_rx_transfer_desc { uint16_t rbid; uint16_t reserved[3]; uint64_t addr; } IWL_PACKED;
 struct iwl_rx_completion_desc { uint32_t reserved1; uint16_t rbid; uint8_t flags; uint8_t reserved2[25]; } IWL_PACKED;
+/* the BE200's (IWL_DEVICE_FAMILY_BZ) */
+struct iwl_rx_completion_desc_bz { uint16_t rbid; uint8_t flags, reserved; } IWL_PACKED;
+static_assert(sizeof(struct iwl_rx_completion_desc_bz) == 4, "rx desc bz");
 #define IWL_RX_CD_FLAGS_FRAGMENTED      IWL_BIT(0)      /* the packet goes on in the next buffer */
 static_assert(sizeof(struct iwl_rx_transfer_desc) == 16 && sizeof(struct iwl_rx_completion_desc) == 32, "rx desc");
 

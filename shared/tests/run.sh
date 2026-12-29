@@ -13,15 +13,17 @@ python3 -I - <<'P'
 import json, plistlib
 d = json.load(open("../../../../../crates/anathema-core/data/firmware.json"))
 files = {f["file"] for f in d["files"]}
-have = [i for c in d["cards"] for i in c["pci"] if not i.startswith("10de:")]
+# Firmware owners include speaker amplifiers as well as wireless adapters.
+wifi = ("AnathemaWiFi", "AnxWiFi80211")
+have = [i for c in d["cards"] if any(k in c["kexts"] for k in wifi) for i in c["pci"]]
 assert len(have) == len(set(have)), "a card twice"
 assert files == {f for c in d["cards"] for f in c["files"]}, "a file without a card, or a card with an unknown file"
 assert {f["licence"] for f in d["files"]} == {l["name"] for l in d["licences"]}
-for k in ("AnathemaWiFi", "AnxWiFi80211"):
+for k in wifi:
     p = plistlib.load(open(f"../../{k}/Info.plist", "rb"))
     ids = {f"{int(m, 16) & 0xffff:04x}:{int(m, 16) >> 16:04x}" for q in p["IOKitPersonalities"].values() for m in q.get("IOPCIMatch", "").split()}
     # AnxWiFi80211, which people get, takes the cards whose drivers are ready and no others
-    want = set(have) if k == "AnathemaWiFi" else {i for c in d["cards"] if c.get("on", True) for i in c["pci"] if i in have}
+    want = {i for c in d["cards"] if k in c["kexts"] and (k == "AnathemaWiFi" or c.get("on", True)) for i in c["pci"]}
     assert ids == want, (k, ids ^ want)
 print("ok,", len(have), "cards,", len(files), "files")
 P

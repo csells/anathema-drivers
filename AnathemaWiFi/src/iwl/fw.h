@@ -5,7 +5,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define IWL_FW_MAX_SECTIONS 64
+#define IWL_FW_MAX_SECTIONS 96    /* the BE200's -90 has 70 */
+#define IWL_FW_MAX_PART     64    /* the device's table of each part of the image (IWL_MAX_DRAM_ENTRY) */
 
 /* a section whose load address is one of these is a marker, not code */
 #define IWL_SEP_CPU1_CPU2 0xffffccccu

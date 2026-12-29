@@ -7,6 +7,7 @@
 struct FakeCard { const char *name; uint16_t device; uint32_t hwRev, rfId; };
 static const FakeCard kCards[] = {
 	{ "9260", 0x2526, 0x321, 0x105110 }, { "AX200", 0x2723, 0x340, 0x10a100 }, { "AX210", 0x2725, 0x420, 0x10d000 },
+	{ "BE200", 0x272b, 0x472, 0x112200 },
 };
 
 static uint8_t fakeFw[2048];
@@ -41,8 +42,10 @@ static IOPCIDevice *fakePci(const FakeCard &c)
 	memset(regs, 0, sizeof regs);
 	auto set = [&](uint32_t r, uint32_t v) { memcpy(regs + r, &v, 4); };
 	set(CSR_HW_REV, c.hwRev); set(CSR_HW_RF_ID, c.rfId);
-	set(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY | CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
-	set(CSR_MAC_ADDR0_OTP, 0x02112233); set(CSR_MAC_ADDR1_OTP, 0x4455);
+	const bool bz = iwl_pci_lookup(c.device)->flags & IWL_DEV_BZ;   /* only its own bits: the others' would never come */
+	set(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW | (bz ? CSR_GP_CNTRL_REG_FLAG_MAC_STATUS |
+	    CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS : CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY));
+	set(bz ? CSR_BZ_MAC_ADDR : CSR_MAC_ADDR0_OTP, 0x02112233); set((bz ? CSR_BZ_MAC_ADDR : CSR_MAC_ADDR0_OTP) + 4, 0x4455);
 	makeFirmware();
 	iwl_fw_file_name(iwl_pci_lookup(c.device), c.hwRev, c.rfId, fakeFwName, sizeof fakeFwName);
 	return p;

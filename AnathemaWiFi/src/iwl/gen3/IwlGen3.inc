@@ -30,9 +30,20 @@ void IwlBackend::rxPut(uint32_t slot, uint32_t vid)
 	}
 }
 
+/* tell the device how far the receive ring is filled (iwl_pcie_rxq_inc_wr_ptr) */
+void IwlBackend::giveRx()
+{
+	if (bz)
+		wr(HBUS_TARG_WRPTR, HBUS_TARG_WRPTR_RX_Q0 | rxWidx());
+	else
+		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
+}
+
 /* the buffer the device filled at ring position `slot` */
 uint32_t IwlBackend::rxVid(uint32_t slot) const
 {
+	if (bz)
+		return ((iwl_rx_completion_desc_bz *)rxUsed.va)[slot].rbid;
 	if (gen3)
 		return ((iwl_rx_completion_desc *)rxUsed.va)[slot].rbid & 0xfff;
 	return ((uint32_t *)rxUsed.va)[slot] & 0xfff;
@@ -47,7 +58,8 @@ bool IwlBackend::gen3RxSkip(uint32_t slot, uint32_t off)
 {
 	if (off)
 		return true;
-	bool more = ((iwl_rx_completion_desc *)rxUsed.va)[slot].flags & IWL_RX_CD_FLAGS_FRAGMENTED;
+	bool more = (bz ? ((iwl_rx_completion_desc_bz *)rxUsed.va)[slot].flags : ((iwl_rx_completion_desc *)rxUsed.va)[slot].flags) &
+	    IWL_RX_CD_FLAGS_FRAGMENTED;
 	bool skip = more || rxJoined;
 	rxJoined = more;
 	if (skip) {
@@ -94,6 +106,7 @@ bool IwlBackend::allocFwSections()
  * the device, set up MSI-X and filled the receive ring. */
 bool IwlBackend::gen3LoadFirmware()
 {
+	static_assert(IWL_FW_MAX_PART <= IWL_MAX_DRAM_ENTRY, "more sections than the device's tables hold");
 	if (!fw.iml || !fw.iml_len) {
 		LOG("firmware %s has no image loader (IML): not an AX210-generation file", fwName);
 		return false;
@@ -141,11 +154,17 @@ bool IwlBackend::gen3LoadFirmware()
 	wr(CSR_IML_DATA_ADDR + 4, (uint32_t)(iml.pa >> 32));
 	wr(CSR_IML_SIZE_ADDR, fw.iml_len);
 	setBit(CSR_CTXT_INFO_BOOT_CTRL, CSR_AUTO_FUNC_BOOT_ENA);
-	if (!dev->integrated)
-		setLtr();
-	else
-		wr(CSR_MSIX_HW_INT_CAUSES_AD, MSIX_HW_INT_CAUSES_REG_IML);
-	wrUmacPrph(UREG_CPU_INIT_RUN, 1);
+	if (bz) {
+		/* its boot-time LTR is right, and the ROM starts from a bit of its own */
+		wr(CSR_FUNC_SCRATCH, CSR_FUNC_SCRATCH_INIT_VALUE);
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_ROM_START);
+	} else {
+		if (!dev->integrated)
+			setLtr();
+		else
+			wr(CSR_MSIX_HW_INT_CAUSES_AD, MSIX_HW_INT_CAUSES_REG_IML);
+		wrUmacPrph(UREG_CPU_INIT_RUN, 1);
+	}
 	if (dev->integrated) {
 		/* a CNVi of this generation may not get its boot-time LTR right and can stall the load, and the host
 		 * cannot set it (iwl_pcie_spin_for_iml): keep the CPU and the device busy until the image loader is
@@ -161,9 +180,8 @@ bool IwlBackend::gen3LoadFirmware()
 		if (!imlDone)
 			LOG("the image loader did not report in 100 ms (%u polls)", loops);
 	}
-	/* the receive buffers: the same free-buffer write index register as on the 22000 family */
 	rxWrite = kRxQueueSize - 8;
-	wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
+	giveRx();
 	return true;
 }
 
@@ -269,7 +287,10 @@ void IwlBackend::gen3StopHandshake()
 	if (!alive || fwDead)
 		return;
 	resetDone = false;
-	wrUmacPrph(UREG_DOORBELL_TO_ISR6, UREG_DOORBELL_TO_ISR6_RESET_HANDSHAKE);
+	if (bz)
+		wr(CSR_DOORBELL_VECTOR, UREG_DOORBELL_TO_ISR6_RESET_HANDSHAKE);
+	else
+		wrUmacPrph(UREG_DOORBELL_TO_ISR6, UREG_DOORBELL_TO_ISR6_RESET_HANDSHAKE);
 	for (int i = 0; i < 200 && !resetDone; i++) {
 		if (rd(CSR_MSIX_HW_INT_CAUSES_AD) & MSIX_HW_INT_CAUSES_REG_RESET_DONE) {
 			resetDone = true;

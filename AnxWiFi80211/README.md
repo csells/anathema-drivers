@@ -1,6 +1,6 @@
 # Wi-Fi: AnxWiFi80211 and AnathemaWiFi
 
-Two drivers for Intel Wi-Fi 5, 6 and 6E cards on macOS 27.3. They share one chip backend, and a stick carries one of them
+Two drivers for Intel Wi-Fi 5, 6, 6E and 7 cards on macOS 27.3. They share one chip backend, and a stick carries one of them
 (both match the same cards):
 
 | chip | PCI ids (8086:) | firmware |
@@ -11,6 +11,7 @@ Two drivers for Intel Wi-Fi 5, 6 and 6E cards on macOS 27.3. They share one chip
 | AX211 in 12th to 14th generation Core (CNVi) | 51f0 51f1 54f0 7a70 7af0 7f70 | `iwlwifi-so-a0-gf-a0-77` + `.pnvm` |
 | AX201, AX203, AX101 in the same machines (an HR radio behind the same ids) | the same six | `iwlwifi-so-a0-hr-b0-77` |
 | AX211 in Meteor Lake (CNVi) | 7e40 2729 | `iwlwifi-ma-b0-gf-a0-89` + `.pnvm` |
+| BE200 (discrete, M.2; Wi-Fi 7) | 272b | `iwlwifi-gl-c0-fm-c0-90` + `iwlwifi-gl-c0-fm-c0.pnvm` |
 | Wireless-AC 9260 (discrete, M.2) | 2526 271b 271c | `iwlwifi-9260-th-b0-jf-b0-46` |
 | Wireless-AC 9560, 9462, 9461 in 8th-9th generation laptops and Gemini Lake (CNVi) | 9df0 a370 30dc 31dc | `iwlwifi-9000-pu-b0-jf-b0-46` |
 | the same modules in 10th-11th generation laptops and Jasper Lake | the AX201's seven | by the MAC step: `iwlwifi-Qu-b0-jf-b0-77`, `iwlwifi-Qu-c0-jf-b0-77` or `iwlwifi-QuZ-a0-jf-b0-77` |
@@ -19,7 +20,8 @@ The four with an AX210 or AX211 firmware (`ty`, `so`, `ma`) are the "AX210 gener
 platform NVM file (PNVM) with regulatory and calibration data for the card's SKU, and other ring formats
 (`../AnathemaWiFi/src/iwl/gen3/`). Their PCI ids also come with a 9560-family radio (JF), which is supported only behind the AX201's ids.
 The AX411 (two GF radios) would need `iwlwifi-so-a0-gf4-a0-77`, which the build does not embed. Meteor Lake's
-firmware knows only the newer station commands (Linux's "MLD API"), which the driver uses there.
+firmware knows only the newer station commands (Linux's "MLD API"), which the driver uses there and on the BE200.
+The BE200 boots the AX210's way too, but resets, wakes, starts and stops through other registers (`IWL_DEV_BZ` in the source).
 Which chip, which firmware, and what differs for an integrated part is in `../AnathemaWiFi/src/iwl/iwl_devices.c`.
 
 A build that asks for it (`M27_WIFI_QWX=1`, see "Firmware") also has a Qualcomm backend, for both drivers:
@@ -130,6 +132,9 @@ The first two entries are the AX200; then the integrated parts and the AX210 gen
   joins nothing there; now 2725 and 7e40 with AnathemaWiFi run without a complaint: 2.4 and 5 GHz and back, channel
   switch, scan under traffic, firmware crash and hang, stuck transmit queue, radio switch, heat (2725 only), and access
   points with long beacons, no low rates, 802.11b protection, lost handshake answers and repeated frames.
+- **BE200 (2026-12-28): never run, neither on a card nor on an emulated one.** Written after Linux 6.12's iwlwifi. Checked only by
+  the host tests (`test/host/test_transport.cpp`, `src/iwl/test_fw.c`): the registers it is started, fed and stopped with, the
+  formats, and that Intel's -90 firmware and PNVM files are read whole. It uses none of Wi-Fi 7: a/g rates like the others.
 - An AX210 or AX211 whose own memory names no radio type gets it from the radio module (51f0 with a blank OTP: joins).
 - 9260, 9560, 9462 (2026-12-15, headless 27.3, on an emulated card that Linux 7.3.8 passes without a complaint). Both drivers on
   2526, 9df0 and, as a JF radio behind an AX201 id, 02f0: WPA2 join at boot, DHCP, ping, 24 MiB down and 20 MiB up with matching
@@ -156,7 +161,7 @@ Known limits:
 - The chips in the table at the top only; 7000 and 8000 series cards are older than the 9000 and not covered.
 - 9260/9560 on their own ids: the firmware has no rate control of its own, so the driver does it (AMRR): it starts at the
   slowest rate after a join and goes up one step every half second while there is traffic.
-- 2.4 and 5 GHz only: no 6 GHz on the AX210/AX211 (no scan of those channels, and the front ends have no 6 GHz band).
+- 2.4 and 5 GHz only: no 6 GHz on the AX210/AX211/BE200 (no scan of those channels, and the front ends have no 6 GHz band).
 - AX210/AX211: the PNVM always comes from Intel's file. Some laptop makers keep their own in a UEFI variable
   (`UefiCnvWlanOemSignedPnvm`); it is not read. Linux falls back to the file too when the variable is not there.
 - Qualcomm: one MSI vector, no 6 GHz, no fragments. The radio switch is not read (ath11k, which this follows, has no code

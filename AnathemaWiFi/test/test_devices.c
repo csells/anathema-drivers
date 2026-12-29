@@ -75,6 +75,27 @@ int main(void)
 		printf("FAIL MLD flag\n");
 		fails++;
 	}
+	/* the BE200: MAC and radio each by its own step (linux-firmware has gl-c0-fm-c0), MLD API, a transport of its own */
+	/* P1 Gen 7, PCI 272b/00f0. Linux reported this MAC revision and RF ID.
+	 * The backend and manifest deliberately pair these with firmware API 90. */
+	fw(0x272b, 0x472, 0x112200, "iwlwifi-gl-c0-fm-c0-90.ucode");
+	fw(0x272b, 0x471, 0x112000, "iwlwifi-gl-b0-fm-a0-90.ucode");
+	fw(0x272b, 0x472, 0x10d000, NULL);
+	fw(0x272b, 0x441, 0x10d000, NULL);
+	fw(0x7e40, 0x472, 0x112200, NULL);
+	fw(0x2725, 0x472, 0x112200, NULL);
+	fw(0x7e40, 0x441, 0x112200, NULL);
+	{
+		char b[48];
+		const struct iwl_pci_dev *d = iwl_pci_lookup(0x272b);
+		const char *n = iwl_pnvm_file_name(d, 0x472, 0x112200, b, sizeof b);
+		if (!d || d->integrated || d->gen != IWL_GEN3 || d->flags != (IWL_DEV_MLD | IWL_DEV_BZ) || !n ||
+		    strcmp(n, "iwlwifi-gl-c0-fm-c0.pnvm")) {
+			printf("FAIL 272b row or PNVM name\n");
+			fails++;
+		}
+	}
+	name(0x272b, 0x00f0, 0x112200, "Intel Wi-Fi 7 BE200");
 	fw(0x2725, 0x340, 0x10a100, NULL);
 	fw(0x2723, 0x420, 0x10d000, NULL);
 	{

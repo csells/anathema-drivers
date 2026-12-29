@@ -1,5 +1,6 @@
 #include "AnathemaHDA.h"
 #include "../shared/dma_low.h"
+#include "../shared/speakers.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/audio/IOAudioBlitterLibDispatch.h>
 #include <kern/clock.h>
@@ -955,6 +956,16 @@ void AnathemaHDAEngine::streamInterrupt()
 	}
 }
 
+// a laptop may have an amplifier between the codec and its speakers, with a driver of its own
+static void speakersPlay(bool on)
+{
+	IOService::getResourceService()->setProperty(kAnaSpeakersPlay, on ? kOSBooleanTrue : kOSBooleanFalse);
+	OSObject *o = IOService::getResourceService()->copyProperty(kAnaSpeakerAmp);
+	if (IOService *amp = OSDynamicCast(IOService, o))
+		amp->callPlatformFunction(kAnaSpeakersPlay, true, nullptr, nullptr, nullptr, nullptr);
+	OSSafeReleaseNULL(o);
+}
+
 void AnathemaHDAEngine::stopStream()
 {
 	UInt32 ctl = sd(HDA_SD_CTL);
@@ -1013,6 +1024,8 @@ IOReturn AnathemaHDAEngine::performAudioEngineStart()
 	hda->streamInterrupt(index, true);
 	hda->w8(ctl, HDA_SD_CTL_DEIE | HDA_SD_CTL_FEIE | HDA_SD_CTL_IOCE | HDA_SD_CTL_RUN);
 	takeTimeStamp(false);
+	if (kind == kAnaHDAOutput)	// once there is a clock to follow
+		speakersPlay(true);
 	LOG("%s starts: %u Hz, %u bits, %u channels (format %04x)", sourceName(), rate, bits, channels, fmt);
 	return kIOReturnSuccess;
 }
@@ -1021,6 +1034,8 @@ IOReturn AnathemaHDAEngine::performAudioEngineStop()
 {
 	codec_t *c = &hda->codec;
 
+	if (kind == kAnaHDAOutput)
+		speakersPlay(false);
 	running = false;
 	stopStream();
 	hda->streamInterrupt(index, false);

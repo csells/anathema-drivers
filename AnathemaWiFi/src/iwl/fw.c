@@ -61,9 +61,9 @@ int iwl_fw_parse(const void *buf, size_t len, struct iwl_fw *fw)
 				fw->rt[fw->n_rt].data = d + 4;
 				fw->rt[fw->n_rt].len = n - 4;
 				fw->n_rt++;
-				if (part == 0) fw->n_lmac++;
-				else if (part == 1) fw->n_umac++;
-				else fw->n_paging++;
+				unsigned *of = part == 0 ? &fw->n_lmac : part == 1 ? &fw->n_umac : &fw->n_paging;
+				if (++*of > IWL_FW_MAX_PART)
+					return IWL_FW_SECTIONS;
 			}
 			break;
 		case TLV_API_CHANGES:

@@ -148,11 +148,11 @@ int main()
 		pci = fakePci(c);
 		pci->cfg[kIOPCIConfigCommand] |= 4;
 		msis = ons = 0; stopped = false;
-		kitOnSleep = [] { if (reg(CSR_RESET) & CSR_RESET_REG_FLAG_SW_RESET) stopped = true; };
+		kitOnSleep = [] { if ((reg(CSR_RESET) & CSR_RESET_REG_FLAG_SW_RESET) || (reg(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_BZ_SW_RESET)) stopped = true; };
 		auto *b = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
 		NEED(b && msis == 1, "%s: no backend", c.name);
 		OFF("after attach");
-		stopped = false; put(CSR_RESET, 0);
+		stopped = false; put(CSR_RESET, 0); put(CSR_GP_CNTRL, reg(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_BZ_SW_RESET);
 		NEED(b->powerOn() != kWiFiOK && ons == 1, "%s: on %d times in a start", c.name, ons);
 		OFF("after a failed start");
 		allDowns(b);

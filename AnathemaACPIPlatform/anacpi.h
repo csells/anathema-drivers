@@ -262,6 +262,7 @@ class AnathemaPCIRoot : public IOPCIHostBridge {
     OSDeclareDefaultStructors(AnathemaPCIRoot);
     IODeviceMemory *ioSpace;
     UInt8 firstBus, lastBus;
+    unsigned lynxGPUState;
 public:
     virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
     virtual bool       start(IOService *provider) APPLE_KEXT_OVERRIDE;

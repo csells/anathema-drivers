@@ -53,6 +53,18 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
 
 Build: `build.sh`. The 27.3 stick build (`r273/pipeline/70-stick.sh`) builds it into the collection.
 
+# AnathemaHWP: Intel's hardware P-states
+
+The loader shows Intel processors that 27's kernel does not know to it as a Haswell, which has no HWP, so nothing asks the
+newer ones for more than their base clock. This kext turns HWP on and gives each processor its own full range.
+It does nothing without the boot argument. `anxhwp=1` logs the registers and `anxhwp=2` turns HWP on.
+
+On a ThinkPad P1 Gen 7 with a Core Ultra 7 165H, 16 of 16 active processors accepted the request.
+Efficiency-core throughput increased under load. The test inferred clock speed from throughput.
+HWP requests after system wake still need verification.
+
+Build: `build.sh`. Test: `test.cpp`, runs on any computer.
+
 # AnathemaEM: Intel gigabit Ethernet (em(4) port)
 
 A port of OpenBSD's em(4) (its shared code compiled as it is, apart from three marked fixes): the I210/I211,

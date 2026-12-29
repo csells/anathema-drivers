@@ -27,6 +27,10 @@ int testWpaInput(struct anx_wpa *w, const uint8_t *, size_t, uint8_t *out, size_
 }
 int testWpaWants(const struct anx_wpa *, const uint8_t *, size_t) { return 0; }
 
+/* which reports get lost: the same for every card, whatever ran before (an unlucky row of them takes longer than allowed) */
+static uint32_t coinAt;
+static bool coin() { coinAt = coinAt * 1103515245u + 12345u; return coinAt >> 16 & 1; }
+
 struct Q { int id; uint32_t from, to; uint8_t *buf; };
 struct Sending {
 	static Sending *it;
@@ -193,6 +197,7 @@ int main()
 {
 	kitQuiet = !getenv("LOUD");
 	for (const FakeCard &card : kCards) {
+		coinAt = 1;
 		unsigned long all = 0;
 		{
 			Sending s(card);
@@ -261,7 +266,7 @@ int main()
 		for (auto &o : odd) {
 			Sending s(card);
 			s.load = false; s.per = o.per; s.slow = o.slow;
-			auto lose = [&](bool last) { return o.lose == 1 ? last && !s.nulls : o.lose == 2 ? rand() & 1 : o.lose == 3; };
+			auto lose = [&](bool last) { return o.lose == 1 ? last && !s.nulls : o.lose == 2 ? coin() : o.lose == 3; };
 			for (int i = 0; i < 20 && s.b->linkState == kLinkUp; i++) {
 				s.nulls = s.taken = 0; s.lose = nullptr; s.lose = lose;
 				s.b->txMeter.limit = s.b->txMeter.most;        /* the queue as long as it can get */

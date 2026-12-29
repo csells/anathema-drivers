@@ -5,7 +5,7 @@
  *
  * Anathema: which Intel Wi-Fi devices the backend knows, and how it names their firmware. Collected from Linux
  * 7.3.8 drivers/net/wireless/intel/iwlwifi: the PCI table and dev-info table of pcie/drv.c, the per-family
- * configuration of cfg/9000.c, cfg/22000.c, cfg/ax210.c, cfg/rf-jf.c, cfg/rf-hr.c and cfg/rf-gf.c, fw/pnvm.c (when a PNVM file is used), iwl_drv_get_fwname_pre() of iwl-drv.c, and the CSR_HW_REV /
+ * configuration of cfg/9000.c, cfg/22000.c, cfg/ax210.c, cfg/rf-jf.c, cfg/rf-hr.c and cfg/rf-gf.c, cfg/bz.c of Linux 6.12, fw/pnvm.c (when a PNVM file is used), iwl_drv_get_fwname_pre() of iwl-drv.c, and the CSR_HW_REV /
  * CSR_HW_RF_ID field layout of iwl-csr.h. Those files carry "SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause";
  * Anathema uses them under BSD-3-Clause (the full terms are in iwl_api.h). Plain C, no allocation: the kext and the
  * host test (test/test_devices.c) build the same file.
@@ -40,6 +40,7 @@ struct iwl_pci_dev {
 /* iwl_pci_dev.flags (gen3) */
 #define IWL_DEV_IMR     0x01      /* the platform has an IMR region (iwl_mac_cfg.imr_enabled) */
 #define IWL_DEV_MLD     0x02      /* the firmware has the MLD API only (MAC/LINK/STA_CONFIG, no MAC_CONTEXT/ADD_STA) */
+#define IWL_DEV_BZ      0x04      /* the Wi-Fi 7 transport (IWL_DEVICE_FAMILY_BZ): the AX210 boot with other registers */
 
 /* CSR_HW_REV: bits 4..15 MAC type, bits 0..3 step (8000 family and later) */
 #define IWL_HW_REV_TYPE(v)      (((v) & 0x000fff0) >> 4)
@@ -63,6 +64,8 @@ struct iwl_pci_dev {
 #define IWL_MAC_TYPE_TY         0x42
 #define IWL_MAC_TYPE_SOF        0x43
 #define IWL_MAC_TYPE_MA         0x44
+#define IWL_MAC_TYPE_GL         0x47
+#define IWL_RF_TYPE_FM          0x112
 #define IWL_RF_TYPE_GF          0x10d
 #define IWL_RF_TYPE_JF2         0x105
 #define IWL_RF_TYPE_JF1         0x108
