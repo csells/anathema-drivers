@@ -641,3 +641,73 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AnathemaPanel, IOService)
+
+// The Intel power engine lists the firmware entry points for low-power S0.
+// Query function zero only. Some of the other functions switch device power.
+#include "lpit.h"
+
+class AnathemaLowPower : public IOService {
+    OSDeclareDefaultStructors(AnathemaLowPower)
+    IOMemoryMap *counterMap;
+
+    void functions(IOACPIPlatformDevice *device, const uint8_t *uuid, unsigned revision, const char *key) {
+        OSObject *args[] = { OSData::withBytes(uuid, 16), OSNumber::withNumber(revision, 32),
+                             OSNumber::withNumber(0ULL, 32), OSArray::withCapacity(1) };
+        if (args[0] && args[1] && args[2] && args[3]) {
+            OSObject *result = evaluate(device, "_DSM", args, 4);
+            if (OSData *mask = OSDynamicCast(OSData, result)) {
+                unsigned n = mask->getLength();
+                if (n && n <= 8)
+                    setProperty(key, LowPower::little((const uint8_t *)mask->getBytesNoCopy(), n), 64);
+            }
+            OSSafeReleaseNULL(result);
+        }
+        for (auto &arg : args) OSSafeReleaseNULL(arg);
+    }
+
+public:
+    bool start(IOService *provider) override {
+        IOACPIPlatformDevice *d = acpiDevice(provider);
+        if (!d) return false;
+        // The platform may still be enumerating its devices. Consult the
+        // original FADT directly, before startSleep publishes its properties.
+        const OSData *fadt = d->getACPITableData("FACP");
+        if (!fadt || fadt->getLength() < 116 ||
+            !(((const uint8_t *)fadt->getBytesNoCopy())[114] & 0x20) ||
+            !IOService::start(provider)) return false;
+        const uint8_t intel[] = {0xa0,0x40,0xeb,0xc4,0xd2,0x6c,0xe2,0x11,0xbc,0xfd,0x08,0x00,0x20,0x0c,0x9a,0x66};
+        const uint8_t ms[] = {0x56,0x0d,0xe0,0x11,0x64,0xce,0xce,0x47,0x83,0x7b,0x1f,0x89,0x8f,0x9a,0xa4,0x61};
+        functions(d, intel, 1, "Anathema LPS0 functions");
+        functions(d, ms, 0, "Anathema LPS0 MS functions");
+
+        const OSData *table = d->getACPITableData("LPIT");
+        LowPower::Counter counter;
+        const auto *data = table ? (const uint8_t *)table->getBytesNoCopy() : nullptr;
+        if (data && LowPower::counter(data, table->getLength(), counter) &&
+            LowPower::supported(data, table->getLength(), counter)) {
+            IOMemoryDescriptor *desc = IOMemoryDescriptor::withAddressRange(counter.address, sizeof(uint32_t),
+                kIODirectionIn | kIOMemoryMapperNone, nullptr);
+            if (desc) {
+                counterMap = desc->map(kIOMapInhibitCache | kIOMapReadOnly);
+                desc->release();
+            }
+            if (counterMap) setProperty("Anathema LPIT Hz", counter.hz, 64);
+        }
+        registerService();
+        return true;
+    }
+
+    // Sample on a registry read. A periodic timer would perturb the measurement.
+    bool serializeProperties(OSSerialize *s) const override {
+        if (counterMap) {
+            uint32_t ticks = *(volatile const uint32_t *)counterMap->getVirtualAddress();
+            const_cast<AnathemaLowPower *>(this)->setProperty("Anathema LPIT ticks", ticks, 32);
+        }
+        return IOService::serializeProperties(s);
+    }
+    void free() override {
+        OSSafeReleaseNULL(counterMap);
+        IOService::free();
+    }
+};
+OSDefineMetaClassAndStructors(AnathemaLowPower, IOService)
