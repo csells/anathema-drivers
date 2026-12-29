@@ -25,6 +25,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <pexpert/pexpert.h>
 #include "acpi_power.h"
+#include "lid.h"
 #include "storage_trace.h"
 
 static IOACPIPlatformDevice *acpiDevice(IORegistryEntry *e) {
@@ -88,6 +89,7 @@ class AnathemaPolled : public IOService {
     UInt32 period;                  // 0: only when notified
     UInt32 every;                   // what it polls with if notifications do not say it all
     bool looked;
+    UInt32 retryMS;
     static void fired(OSObject *owner, IOTimerEventSource *) {
         AnathemaPolled *p = (AnathemaPolled *)owner;
         if (!p->looked) {
@@ -97,10 +99,13 @@ class AnathemaPolled : public IOService {
             OSSafeReleaseNULL(ec);
             p->ready();
         }
+        p->retryMS = 0;
         p->poll();
-        if (p->period) p->timer->setTimeoutMS(p->period);
+        UInt32 next = p->retryMS ? p->retryMS : p->period;
+        if (next) p->timer->setTimeoutMS(next);
     }
 protected:
+    void retryAfter(UInt32 ms) { retryMS = ms; }
     virtual void poll() = 0;
     virtual void ready() {}         // once, before the first poll: every device of the namespace exists by now
     void again() { if (timer) timer->setTimeoutMS(1); }
@@ -140,6 +145,7 @@ class AnathemaEC : public IOService {
     IOLock *lock;
     uint16_t dataPort, commandPort;
     int failures;
+    bool readSeen;
 
     bool wait(uint8_t mask, uint8_t want) {
         for (int i = 0; i < 2000; i++, IODelay(i < 100 ? 2 : 50))
@@ -166,8 +172,11 @@ class AnathemaEC : public IOService {
                            void *context) {
         AnathemaEC *ec = (AnathemaEC *)context;
         uint8_t *bytes = (uint8_t *)value;
-        bool write = operation == 1;
-        if (!write && bitWidth <= 64) *value = 0;
+        if (!value || !ecTransferFits(address.addr64, bitWidth) ||
+            (operation != kIOACPIAddressSpaceOpRead && operation != kIOACPIAddressSpaceOpWrite))
+            return kIOReturnBadArgument;
+        bool write = operation == kIOACPIAddressSpaceOpWrite;
+        if (!write) *value = 0;
         IOReturn r = kIOReturnSuccess;
         IOLockLock(ec->lock);
         for (UInt32 i = 0; i < (bitWidth + 7) / 8; i++)
@@ -178,6 +187,10 @@ class AnathemaEC : public IOService {
                 r = kIOReturnTimeout;
                 break;
             }
+        if (r == kIOReturnSuccess && !write && !ec->readSeen) {
+            ec->readSeen = true;
+            ec->setProperty("AnathemaEC read", true);
+        }
         IOLockUnlock(ec->lock);
         return r;
     }
@@ -342,17 +355,33 @@ class AnathemaLid : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaLid)
     enum { kIOPMSetValue = 1 << 16 };       // xnu iokit/IOKit/pwr_mgt/IOPMPrivate.h
     IOACPIPlatformDevice *device;
-    int closed;
-    bool maySleep, woke, asleep;
+    LidState lid;
+    bool maySleep, observe;
+    unsigned powerEpoch;     // odd while asleep
+    unsigned sampledEpoch;
 
     void poll() override {
-        uint64_t open = 1;
-        if (!integer(device, "_LID", &open)) return;
-        int now = open == 0;
-        bool opened = closed == 1 && !now, said = !woke && now == closed;
-        woke = false;
-        if (said) return;
-        closed = now;
+        unsigned epoch = __atomic_load_n(&powerEpoch, __ATOMIC_ACQUIRE);
+        if (epoch & 1) return;
+        uint64_t open = 0;
+        bool valid = integer(device, "_LID", &open);
+        if (epoch != __atomic_load_n(&powerEpoch, __ATOMIC_ACQUIRE)) return;
+        LidState::Change change = lid.sample(valid, open, sampledEpoch != epoch);
+        sampledEpoch = epoch;
+        if (change == LidState::Invalid) {
+            setProperty("AnathemaLid errors", lid.errors, 32);
+            setProperty("AnathemaLid valid", false);
+            retryAfter(1000);
+            return;
+        }
+        if (change == LidState::Confirm) { retryAfter(100); return; }
+        if (getProperty("AnathemaLid valid") != kOSBooleanTrue) setProperty("AnathemaLid valid", true);
+        if (change == LidState::None) return;
+        bool now = lid.stable == 1, opened = change == LidState::Opened;
+        setProperty("AnathemaLid closed", now);
+        setProperty("AnathemaLid closes", lid.closes, 32);
+        setProperty("AnathemaLid opens", lid.opens, 32);
+        if (observe) return;
         setProperty("AppleClamshellState", now ? kOSBooleanTrue : kOSBooleanFalse);
         IOPMrootDomain *root = getPMRootDomain();
         if (root && maySleep) {
@@ -376,7 +405,12 @@ public:
     bool start(IOService *provider) override {
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
-        closed = -1;
+        // In observation mode even a machine booted with its lid shut must
+        // not receive clamshell properties, resources or power notifications.
+        observe = getProperty("AnathemaLidObserveOnly") == kOSBooleanTrue;
+        setProperty("AnathemaLid observing", observe);
+        setProperty("AnathemaLid valid", false);
+        setProperty("AnathemaLid errors", (unsigned)0, 32);
         // The root domain hears of the lid and decides whether a closed one sleeps the machine, unless boot-arg
         // anlid_sleep=0 keeps it out. Where there is no S3, macOS only turns the display off until the lid opens.
         uint32_t on = 1;
@@ -395,8 +429,11 @@ public:
     }
     // the lid may have moved during the sleep, and the root domain wants to hear where it is after every wake
     IOReturn setPowerState(unsigned long state, IOService *) override {
-        if (state && asleep) { woke = true; again(); }
-        asleep = state == 0;
+        unsigned epoch = __atomic_load_n(&powerEpoch, __ATOMIC_RELAXED);
+        if ((epoch & 1) != (unsigned)!state) {
+            __atomic_add_fetch(&powerEpoch, 1u, __ATOMIC_RELEASE);
+            if (state) again();
+        }
         return IOPMAckImplied;
     }
 };
