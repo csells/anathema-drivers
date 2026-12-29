@@ -29,7 +29,9 @@ files in `/private/var/db/anathema/firmware`; `anathema-core firmware` downloads
 amplifier firmware. The driver does not read factory speaker calibration. Physical output on the P1 is unverified.
 Use `antas=0` to leave the amplifiers off.
 
-On the ThinkPad P1 Gen 7 the ALC287 codec replay selected the headphone pin 0x21 and the external microphone
+On the ThinkPad P1 Gen 7 the ALC287 published 48 kHz output engines and mixer controls. AnathemaTAS attached
+and reported that it was waiting for firmware. Playback and capture remain untested.
+The ALC287 codec replay selected the headphone pin 0x21 and the external microphone
 pin 0x19. Linux reported two digital microphones in NHLT and a separate DMIC Raw capture device on the Intel
 SOF audio DSP. This HDA driver does not implement that digital microphone route.
 

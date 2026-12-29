@@ -132,9 +132,11 @@ The first two entries are the AX200; then the integrated parts and the AX210 gen
   joins nothing there; now 2725 and 7e40 with AnathemaWiFi run without a complaint: 2.4 and 5 GHz and back, channel
   switch, scan under traffic, firmware crash and hang, stuck transmit queue, radio switch, heat (2725 only), and access
   points with long beacons, no low rates, 802.11b protection, lost handshake answers and repeated frames.
-- **BE200 (2026-12-28): never run, neither on a card nor on an emulated one.** Written after Linux 6.12's iwlwifi. Checked only by
-  the host tests (`test/host/test_transport.cpp`, `src/iwl/test_fw.c`): the registers it is started, fed and stopped with, the
-  formats, and that Intel's -90 firmware and PNVM files are read whole. It uses none of Wi-Fi 7: a/g rates like the others.
+- **BE200 on the ThinkPad P1 Gen 7 (2026-12-29)**. On 8086:272b (subsystem 8086:00f0), AnathemaWiFi loaded
+  Intel's API 90 firmware and PNVM and published an IOEthernetInterface. One scan timed out (−60) with no cached
+  results. On a second boot the count advanced after 2.16 seconds, again with no cached results. The driver counts
+  failed scans too. Native AnxWiFi80211, association and traffic remain untested on this card. The driver uses a/g
+  rates and does not support 6 GHz. Host tests cover transport and firmware parsing.
 - An AX210 or AX211 whose own memory names no radio type gets it from the radio module (51f0 with a blank OTP: joins).
 - 9260, 9560, 9462 (2026-12-15, headless 27.3, on an emulated card that Linux 7.3.8 passes without a complaint). Both drivers on
   2526, 9df0 and, as a JF radio behind an AX201 id, 02f0: WPA2 join at boot, DHCP, ping, 24 MiB down and 20 MiB up with matching

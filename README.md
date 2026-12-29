@@ -56,7 +56,8 @@ Build: `build.sh`. The 27.3 stick build (`r273/pipeline/70-stick.sh`) builds it 
 # ThinkPad P1 Gen 7 wired Ethernet and boot display
 
 - `AnathemaURE` drives the RTL8153 USB adapter (0bda:8153, configuration 1, interface 0) in vendor mode.
-  The P1's wired interface appeared directly below this driver and carried live traffic. Use
+  On the P1, revision 0x5c20 negotiated 1000 Mbit/s full duplex. The driver's child interface carried
+  live traffic. Opt in with
   `M27_NET=1 M27_NET_URE_DRIVER=1` in the portable step 70. `M27_NET_URE=1` separately selects the
   Apple patcher and CDC support. This was tested with both options enabled. Keep a recovery path when
   changing the driver for the only wired interface. The driver targets the original RTL8153 revision
