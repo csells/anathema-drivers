@@ -2,6 +2,7 @@
 #include "acpi_power.h"
 #include "lid.h"
 #include "poll_power.h"
+#include "panel_id.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -51,6 +52,22 @@ int main() {
     assert(ecTransferFits(255, 8) && ecTransferFits(248, 64));
     assert(!ecTransferFits(255, 9) && !ecTransferFits(256, 1));
     assert(!ecTransferFits(0, 0) && !ecTransferFits(0, UINT32_MAX));
+    uint8_t id[128] = {0,255,255,255,255,255,255,0, 0x4c,0x83,0x65,0x41};
+    id[21] = 34;
+    id[22] = 22;
+    for (size_t j = 0; j < 127; ++j) id[127] -= id[j];
+    assert(p1InternalPanel(0, id, sizeof(id)));
+    assert(!p1InternalPanel(1, id, sizeof(id)));
+    assert(!p1InternalPanel(0, nullptr, sizeof(id)));
+    for (size_t j = 0; j < sizeof(id); ++j) assert(!p1InternalPanel(0, id, j));
+    for (size_t j = 0; j < 127; ++j) {
+        ++id[j];
+        assert(!p1InternalPanel(0, id, sizeof(id)));
+        --id[127];
+        assert(p1InternalPanel(0, id, sizeof(id)) == (j >= 12 && j != 21 && j != 22));
+        ++id[127];
+        --id[j];
+    }
     PollPower power;
     assert(power.transition(true) == PollPower::Unchanged && !power.takeRefresh());
     assert(power.transition(false) == PollPower::Pause && power.paused);

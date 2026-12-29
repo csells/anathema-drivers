@@ -738,3 +738,27 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AnathemaLowPower, IOService)
+
+// IOGraphics counts built-in panels by their IODisplay class. The boot
+// framebuffer reads its EDID from eDP A but supplies no native panel class.
+// Retain IODisplay's ordinary PM callbacks, just as AppleDisplay does.
+// This does not register brightness controls or change sleep assertions.
+#include <IOKit/graphics/IOFramebuffer.h>
+#include "panel_id.h"
+
+class AnathemaInternalDisplay : public IOBacklightDisplay {
+    OSDeclareDefaultStructors(AnathemaInternalDisplay)
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override {
+        IODisplayConnect *connection = OSDynamicCast(IODisplayConnect, provider);
+        if (!connection || connection->getConnection() != 0) return nullptr;
+        IOFramebuffer *fb = connection->getFramebuffer();
+        if (!fb || !fb->metaCast("XeGfxIntelFramebuffer")) return nullptr;
+        UInt8 block[128];
+        IOByteCount size = sizeof(block);
+        if (fb->getDDCBlock(0, 1, kIODDCBlockTypeEDID, 0, block, &size) != kIOReturnSuccess ||
+            !p1InternalPanel(connection->getConnection(), block, size)) return nullptr;
+        return IOBacklightDisplay::probe(provider, score);
+    }
+};
+OSDefineMetaClassAndStructors(AnathemaInternalDisplay, IOBacklightDisplay)
