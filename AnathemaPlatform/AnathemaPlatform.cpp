@@ -720,10 +720,11 @@ class AnathemaLowPower : public IOService {
         return supported;
     }
 
-    // The P1 describes a device as (namespace path, enabled, (0, (0xff,
+    // The P1 describes a device as (descriptor, enabled, (0, (0xff,
     // minimum D-state [, function state]))). These are requirements, never
     // evidence that any of the devices has actually reached its target.
-    static bool constraints(OSArray *rows, OSDictionary *targets) {
+    bool constraints(OSArray *rows, OSDictionary *targets) {
+        setProperty("Anathema target rows", rows ? rows->getCount() : 0U, 32);
         if (!rows || !targets || !rows->getCount() || rows->getCount() > 120) return false;
         for (unsigned i = 0; i < rows->getCount(); ++i) {
             auto *row = OSDynamicCast(OSArray, rows->getObject(i));
@@ -745,7 +746,10 @@ class AnathemaLowPower : public IOService {
             auto *label = LowPower::target(zero->unsigned64BitValue(), scope->unsigned64BitValue(),
                 state->unsigned64BitValue(), hasFunction, function ? function->unsigned64BitValue() : 0);
             const char *path = name->getCStringNoCopy();
-            if (!label || !LowPower::devicePath(path, name->getLength()) || targets->getObject(path)) return false;
+            if (!label || !LowPower::deviceDescriptor(path, name->getLength()) || targets->getObject(path)) {
+                setProperty("Anathema rejected target index", i, 32);
+                return false;
+            }
             OSString *value = OSString::withCString(label);
             if (!value) return false;
             bool added = targets->setObject(path, value);

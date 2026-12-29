@@ -27,4 +27,18 @@ static inline bool devicePath(const char *path, size_t n) {
     }
     return segment != 0;
 }
+
+// PEPD identifiers are not necessarily resolvable ACPI paths. The P1
+// concatenates "PR0" and an integer for CPUs 0-9. ACPICA converts it
+// to 16 hex digits. Preserve the original spelling for diagnostics.
+// The modem selector is a USB hardware ID pattern, not an AML name.
+static inline bool deviceDescriptor(const char *path, size_t n) {
+    if (devicePath(path, n)) return true;
+    if (!path) return false;
+    constexpr char cpu[] = "\\_SB.PR0" "000000000000000";
+    constexpr char modem[] = "USB\\VID_8087&PID_0AC9&MI*";
+    if (n == sizeof(cpu) && !__builtin_memcmp(path, cpu, n - 1))
+        return path[n - 1] >= '0' && path[n - 1] <= '9';
+    return n == sizeof(modem) - 1 && !__builtin_memcmp(path, modem, n);
+}
 }

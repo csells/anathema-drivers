@@ -16,6 +16,13 @@ int main(int argc, char **argv) {
         assert(LowPower::devicePath(path, strlen(path)));
     for (const char *path : {"\\_SB.", "\\_SB..EC", "\\_SB.PC00.", "\\_SB.0", "\\_SB.LONG0", "Reserved"})
         assert(!LowPower::devicePath(path, strlen(path)));
+    for (const char *descriptor : {"\\_SB.PR0" "0000000000000009", "USB\\VID_8087&PID_0AC9&MI*"}) {
+        assert(!LowPower::devicePath(descriptor, strlen(descriptor)));
+        assert(LowPower::deviceDescriptor(descriptor, strlen(descriptor)));
+    }
+    for (const char *descriptor : {"\\_SB.PR0" "000000000000000A", "\\_SB.PR0" "0000000000000010",
+                                   "USB\\VID_8087&PID_0AC9&MI", "USB\\VID_8087&PID_0AC9&MI**"})
+        assert(!LowPower::deviceDescriptor(descriptor, strlen(descriptor)));
     assert(!strcmp(LowPower::target(0, 255, 0, true, 129), "D0/0x81"));
     assert(!strcmp(LowPower::target(0, 255, 3, false, 0), "D3"));
     assert(!strcmp(LowPower::target(0, 255, 2, false, 0), "D2"));
