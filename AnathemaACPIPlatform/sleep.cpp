@@ -190,8 +190,23 @@ void AnathemaPlatform::startSleep(void) {
     UINT8 a, b;
     // PM1 control in memory space would need a mapping made with interrupts off (AcpiOsReadMemory): not attempted
     bool ports = AcpiGbl_FADT.XPm1aControlBlock.SpaceId == ACPI_ADR_SPACE_SYSTEM_IO || AcpiGbl_FADT.Pm1aControlBlock;
-    bool machine = !AcpiGbl_ReducedHardware && ports && AcpiGbl_FACS && ACPI_SUCCESS(AcpiGetSleepTypeData(ACPI_STATE_S3, &a, &b));
+    // An _S3 name in the AML may be inside a conditional that never ran.
+    // Keep the evaluated result available after the early kernel log rotates.
+    const char *status;
+    bool machine = false;
+    if (AcpiGbl_ReducedHardware) status = "hardware-reduced ACPI";
+    else if (!ports) status = "no PM1 control port";
+    else if (!AcpiGbl_FACS) status = "no FACS";
+    else {
+        ACPI_STATUS result = AcpiGetSleepTypeData(ACPI_STATE_S3, &a, &b);
+        machine = ACPI_SUCCESS(result);
+        status = AcpiFormatException(result);
+    }
     gCanSleep = machine && anacpiHasS3Block();
+    setProperty("AnathemaACPI S3 firmware", status);
+    setProperty("AnathemaACPI S3 prepared", gCanSleep);
+    setProperty("AnathemaACPI low power S0", (AcpiGbl_FADT.Flags & ACPI_FADT_LOW_POWER_S0) != 0);
+    IOLog("AnathemaACPI: S3 firmware %s, platform prepared %u\n", status, (unsigned)gCanSleep);
     if (!gCanSleep) { IOLog("AnathemaACPI: no sleep, %s\n", machine ? "the loader has not prepared it" : "no S3 on this machine"); return; }
     AcpiGetDevices(NULL, addWakeDevice, getProperty("AnathemaACPIEvents"), NULL);      // set by startEvents
     for (unsigned i = 0; i < gWakeCount; i++)
