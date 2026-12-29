@@ -44,7 +44,8 @@ static void apply(void *) {
 
 class AnathemaHWP : public IOService {
     OSDeclareDefaultStructors(AnathemaHWP)
-    bool asleep;
+    bool asleep = false;
+    unsigned resumes = 0;
 public:
     bool start(IOService *provider) override;
     IOReturn setPowerState(unsigned long state, IOService *) override;
@@ -65,18 +66,22 @@ bool AnathemaHWP::start(IOService *provider) {
 
     mp_rendezvous_no_intrs(look, nullptr);
     if (mode == 2) mp_rendezvous_no_intrs(apply, nullptr);
-    int cpus = 0, good = 0;
+    int cpus = 0;
     for (int c = 0; c < kMaxCpus; c++) {
         const HwpRow &w = gRow[c];
         if (!w.seen) continue;
-        cpus++; good += w.ok;
+        cpus++;
         IOLog("AnathemaHWP: cpu %d apic %u %s: base %u ran %u asked %u turbo %s, hwp was %s, cap 0x%08x request 0x%08x -> 0x%08x\n", c, w.apic,
               w.kind == 0x40 ? "P" : w.kind == 0x20 ? "E" : "?", (unsigned)(w.platform >> 8 & 0xff), (unsigned)(w.status >> 8 & 0xff),
               (unsigned)(w.ctl >> 8 & 0xff), w.misc >> 38 & 1 ? "OFF" : "on", w.enableBefore & 1 ? "on" : "off",
               (unsigned)w.cap, (unsigned)w.requestBefore, (unsigned)w.request);
     }
     if (mode == 1) { IOLog("AnathemaHWP: looked at %d processors, changed nothing (anxhwp=1)\n", cpus); return true; }
-    IOLog("AnathemaHWP: on, %d of %d processors took the request, energy preference 0x%x\n", good, cpus, gEpp ? kHwpEpp : 0);
+    unsigned good = hwpReadbacks(gRow);
+    setProperty("AnathemaHWP boot CPUs", cpus, 32);
+    setProperty("AnathemaHWP readbacks", good, 32);
+    setProperty("AnathemaHWP resumes", resumes, 32);
+    IOLog("AnathemaHWP: on, %u of %d processors took the request, energy preference 0x%x\n", good, cpus, gEpp ? kHwpEpp : 0);
 
     static IOPMPowerState states[2] = {
         {kIOPMPowerStateVersion1, 0, 0, 0},
@@ -89,9 +94,16 @@ bool AnathemaHWP::start(IOService *provider) {
     return true;
 }
 
-// S3 resets the registers
+// System sleep can reset the registers.
 IOReturn AnathemaHWP::setPowerState(unsigned long state, IOService *) {
-    if (state && asleep) mp_rendezvous_no_intrs(apply, nullptr);
+    if (state && asleep) {
+        hwpBeginResume(gRow);
+        mp_rendezvous_no_intrs(apply, nullptr);
+        unsigned good = hwpReadbacks(gRow);
+        setProperty("AnathemaHWP readbacks", good, 32);
+        setProperty("AnathemaHWP resumes", ++resumes, 32);
+        IOLog("AnathemaHWP: resume %u, %u matching requests on boot CPUs\n", resumes, good);
+    }
     asleep = !state;
     return IOPMAckImplied;
 }

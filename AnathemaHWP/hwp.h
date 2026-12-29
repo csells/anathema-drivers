@@ -48,3 +48,14 @@ template <class M> void hwpApply(M &m, bool hasInterrupt, bool hasEpp, HwpRow &r
         r.ok = m.read(kMsrHwpRequest, &r.request) && r.request == request;
     }
 }
+
+// Compare every pass against the boot CPUs. A CPU absent from the resume
+// rendezvous must not retain a successful readback from the preceding pass.
+template <unsigned N> void hwpBeginResume(HwpRow (&rows)[N]) {
+    for (auto &r : rows) r.ok = false;
+}
+template <unsigned N> unsigned hwpReadbacks(const HwpRow (&rows)[N]) {
+    unsigned n = 0;
+    for (const auto &r : rows) if (r.seen && r.ok) n++;
+    return n;
+}

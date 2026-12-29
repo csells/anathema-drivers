@@ -61,7 +61,9 @@ It does nothing without the boot argument. `anxhwp=1` logs the registers and `an
 
 On a ThinkPad P1 Gen 7 with a Core Ultra 7 165H, 16 of 16 active processors accepted the request.
 Efficiency-core throughput increased under load. The test inferred clock speed from throughput.
-HWP requests after system wake still need verification.
+Check `ioreg -r -c AnathemaHWP -l` for the boot CPU count, matching request readbacks and resume count.
+After waking, check that the resume count advanced before interpreting the readback count. A processor absent
+from that pass counts as a missing readback. Clock speed and battery life need separate measurements.
 
 Build: `build.sh`. Test: `test.cpp`, runs on any computer.
 

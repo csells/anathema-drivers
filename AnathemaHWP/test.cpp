@@ -26,5 +26,17 @@ int main() {
     { Fake f = cpu(0); HwpRow r = {}; hwpApply(f, true, true, r); assert(!r.ok && f.reg[kMsrHwpRequest] == 0x8000ff01); }     // senseless capability: request untouched
     { Fake f; HwpRow r = {}; hwpLook(f, r); hwpApply(f, true, true, r); assert(!r.ok && !f.writes); }                 // no such registers: no write
     { Fake f = cpu(0x010c1a4d); f.reg.erase(kMsrHwpInterrupt); HwpRow r = {}; hwpApply(f, false, true, r); assert(r.ok); }
+    { Fake f = cpu(0x010c1a4d); HwpRow rows[3] = {};
+      rows[0].seen = rows[2].seen = true;
+      for (auto &r : rows) hwpApply(f, true, true, r);
+      assert(hwpReadbacks(rows) == 2);     // count only CPUs seen at boot
+      hwpBeginResume(rows);
+      assert(hwpReadbacks(rows) == 0);
+      hwpApply(f, true, true, rows[2]);
+      assert(hwpReadbacks(rows) == 1);     // CPU 0 did not participate
+      hwpBeginResume(rows);
+      f.reg.erase(kMsrHwpRequest);
+      hwpApply(f, true, true, rows[2]);
+      assert(hwpReadbacks(rows) == 0); }   // no stale success after a fault
     puts("hwp: ok");
 }
