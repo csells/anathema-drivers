@@ -26,6 +26,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <pexpert/pexpert.h>
 #include "acpi_power.h"
 #include "lid.h"
+#include "poll_power.h"
 #include "storage_trace.h"
 
 static IOACPIPlatformDevice *acpiDevice(IORegistryEntry *e) {
@@ -90,8 +91,30 @@ class AnathemaPolled : public IOService {
     UInt32 every;                   // what it polls with if notifications do not say it all
     bool looked;
     UInt32 retryMS;
+    PollPower power;
+
+    static IOReturn changePower(OSObject *owner, void *on, void *, void *, void *) {
+        auto *p = (AnathemaPolled *)owner;
+        switch (p->power.transition(on != nullptr)) {
+        case PollPower::Pause:
+            p->timer->disable();
+            p->timer->cancelTimeout();
+            p->setProperty("Anathema polling paused", true);
+            break;
+        case PollPower::Restart:
+            p->setProperty("Anathema polling paused", false);
+            p->setProperty("Anathema polling resumes", p->power.resumes, 32);
+            p->timer->enable();
+            p->again();
+            break;
+        case PollPower::Unchanged:
+            break;
+        }
+        return kIOReturnSuccess;
+    }
     static void fired(OSObject *owner, IOTimerEventSource *) {
         AnathemaPolled *p = (AnathemaPolled *)owner;
+        if (p->power.paused) return;
         if (!p->looked) {
             p->looked = true;
             IOACPIPlatformDevice *ec = findDevice(isEC);
@@ -100,23 +123,44 @@ class AnathemaPolled : public IOService {
             p->ready();
         }
         p->retryMS = 0;
-        p->poll();
+        p->poll(p->power.takeRefresh());
         UInt32 next = p->retryMS ? p->retryMS : p->period;
         if (next) p->timer->setTimeoutMS(next);
     }
 protected:
     void retryAfter(UInt32 ms) { retryMS = ms; }
-    virtual void poll() = 0;
+    virtual void poll(bool resumed) = 0;
     virtual void ready() {}         // once, before the first poll: every device of the namespace exists by now
     void again() { if (timer) timer->setTimeoutMS(1); }
     // `polling`: how often, in ms, where notifications are missing (an embedded controller, or no ACPI events)
     // and `anyway` what any machine does (0: nothing)
-    bool run(UInt32 first, UInt32 polling, UInt32 anyway) {
+    bool run(IOService *provider, UInt32 first, UInt32 polling, UInt32 anyway) {
         every = polling;
         period = anyway;
         loop = IOWorkLoop::workLoop();
         timer = loop ? IOTimerEventSource::timerEventSource(this, fired) : nullptr;
-        if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
+        if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(timer);
+            OSSafeReleaseNULL(loop);
+            return false;
+        }
+        setProperty("Anathema polling paused", false);
+        setProperty("Anathema polling resumes", (unsigned)0, 32);
+        static IOPMPowerState states[2] = {
+            {kIOPMPowerStateVersion1, 0, 0, 0},
+            {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+        };
+        PMinit();
+        provider->joinPMtree(this);
+        if (registerPowerDriver(this, states, 2) != kIOReturnSuccess || makeUsable() != kIOReturnSuccess) {
+            PMstop();
+            timer->disable();
+            loop->removeEventSource(timer);
+            OSSafeReleaseNULL(timer);
+            OSSafeReleaseNULL(loop);
+            return false;
+        }
+        registerService();
         timer->setTimeoutMS(first);
         return true;
     }
@@ -127,6 +171,12 @@ protected:
     // notifications of another device than the provider
     void follow(IOService *other) { other->registerInterest(gIOGeneralInterest, interested, this); }
 public:
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        // Drain any in-flight EC transaction on the timer's own gate before
+        // acknowledging. Notifications racing the pause see a disabled timer.
+        loop->runAction(changePower, this, state ? this : nullptr);
+        return IOPMAckImplied;
+    }
     IOReturn message(UInt32 type, IOService *provider, void *argument) override {
         if (type != kIOACPIMessageDeviceNotification) return IOService::message(type, provider, argument);
         again();
@@ -287,7 +337,7 @@ class AnathemaBattery : public AnathemaPolled {
         adapter = findDevice(isAdapter);
         if (adapter) follow(adapter);       // plugging it in or out changes what the battery does
     }
-    void poll() override {
+    void poll(bool resumed) override {
         uint64_t status = 0;
         uint64_t n[24];
         if (integer(device, "_STA", &status) && !(status & 0x10)) {       // slot empty
@@ -302,8 +352,8 @@ class AnathemaBattery : public AnathemaPolled {
             haveInfo = logged = false;
             return;
         }
-        if (!haveInfo || newInfo) {
-            newInfo = false;
+        bool update = __atomic_exchange_n(&newInfo, false, __ATOMIC_ACQUIRE);
+        if (!haveInfo || update || resumed) {
             size_t c = numbers(device, "_BIX", n, 24);
             haveInfo = c && battery_info(n, c, 1, &info);
             if (!haveInfo) {
@@ -338,12 +388,12 @@ public:
     bool start(IOService *provider) override {
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
-        registerService();
-        return run(1000, 10000, 60000);
+        return run(provider, 1000, 10000, 60000);
     }
     IOReturn message(UInt32 type, IOService *provider, void *argument) override {
         // 0x80: the state changed; 0x81: the information (another battery, another full charge)
-        if (type == kIOACPIMessageDeviceNotification && argument && *(UInt32 *)argument == 0x81) newInfo = true;
+        if (type == kIOACPIMessageDeviceNotification && argument && *(UInt32 *)argument == 0x81)
+            __atomic_store_n(&newInfo, true, __ATOMIC_RELEASE);
         return AnathemaPolled::message(type, provider, argument);
     }
 };
@@ -357,17 +407,12 @@ class AnathemaLid : public AnathemaPolled {
     IOACPIPlatformDevice *device;
     LidState lid;
     bool maySleep, observe;
-    unsigned powerEpoch;     // odd while asleep
-    unsigned sampledEpoch;
 
-    void poll() override {
-        unsigned epoch = __atomic_load_n(&powerEpoch, __ATOMIC_ACQUIRE);
-        if (epoch & 1) return;
+    void poll(bool resumed) override {
+        if (resumed) setProperty("AnathemaLid valid", false);
         uint64_t open = 0;
         bool valid = integer(device, "_LID", &open);
-        if (epoch != __atomic_load_n(&powerEpoch, __ATOMIC_ACQUIRE)) return;
-        LidState::Change change = lid.sample(valid, open, sampledEpoch != epoch);
-        sampledEpoch = epoch;
+        LidState::Change change = lid.sample(valid, open, resumed);
         if (change == LidState::Invalid) {
             setProperty("AnathemaLid errors", lid.errors, 32);
             setProperty("AnathemaLid valid", false);
@@ -416,25 +461,7 @@ public:
         uint32_t on = 1;
         PE_parse_boot_argn("anlid_sleep", &on, sizeof(on));
         maySleep = on;
-        static IOPMPowerState states[2] = {
-            {kIOPMPowerStateVersion1, 0, 0, 0},
-            {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
-        };
-        PMinit();
-        provider->joinPMtree(this);
-        registerPowerDriver(this, states, 2);
-        makeUsable();
-        registerService();
-        return run(1000, 1000, 0);
-    }
-    // the lid may have moved during the sleep, and the root domain wants to hear where it is after every wake
-    IOReturn setPowerState(unsigned long state, IOService *) override {
-        unsigned epoch = __atomic_load_n(&powerEpoch, __ATOMIC_RELAXED);
-        if ((epoch & 1) != (unsigned)!state) {
-            __atomic_add_fetch(&powerEpoch, 1u, __ATOMIC_RELEASE);
-            if (state) again();
-        }
-        return IOPMAckImplied;
+        return run(provider, 1000, 1000, 0);
     }
 };
 OSDefineMetaClassAndStructors(AnathemaLid, AnathemaPolled)

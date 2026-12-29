@@ -1,6 +1,7 @@
 // host test for acpi_power.h: clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
 #include "acpi_power.h"
 #include "lid.h"
+#include "poll_power.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -50,6 +51,17 @@ int main() {
     assert(ecTransferFits(255, 8) && ecTransferFits(248, 64));
     assert(!ecTransferFits(255, 9) && !ecTransferFits(256, 1));
     assert(!ecTransferFits(0, 0) && !ecTransferFits(0, UINT32_MAX));
+    PollPower power;
+    assert(power.transition(true) == PollPower::Unchanged && !power.takeRefresh());
+    assert(power.transition(false) == PollPower::Pause && power.paused);
+    assert(power.transition(false) == PollPower::Unchanged && !power.takeRefresh());
+    assert(power.transition(true) == PollPower::Restart && !power.paused);
+    assert(power.transition(true) == PollPower::Unchanged && power.resumes == 1);
+    assert(power.takeRefresh() && !power.takeRefresh());
+    assert(power.transition(false) == PollPower::Pause);
+    assert(power.transition(true) == PollPower::Restart);
+    assert(power.transition(false) == PollPower::Pause && !power.takeRefresh());
+    assert(power.transition(true) == PollPower::Restart && power.takeRefresh() && power.resumes == 3);
     LidState lid;
     assert(lid.sample(false, 0) == LidState::Invalid && lid.stable == -1);
     assert(lid.sample(true, 1) == LidState::Confirm);
