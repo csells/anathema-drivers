@@ -9,6 +9,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
 extern "C" {
 #include "acpi.h"
 #include "accommon.h"
@@ -82,6 +83,59 @@ static void inspectRoute(AnathemaPlatform *platform, const char *key, const char
              sampled ? "" : "unavailable/", (unsigned)flags, (unsigned)events,
              (unsigned)(sampled && anRuntimeGpe(events, flags)));
     platform->setProperty(key, text);
+}
+
+static ACPI_HANDLE usbNode(const char *path) {
+    ACPI_HANDLE handle = nullptr;
+    return ACPI_SUCCESS(AcpiGetHandle(nullptr, (char *)path, &handle)) ? handle : nullptr;
+}
+
+static unsigned usbList(ACPI_HANDLE dev, const char *name, const AnUsbResources &resources) {
+    ACPI_BUFFER out = {ACPI_ALLOCATE_BUFFER, nullptr};
+    ACPI_STATUS status = AcpiEvaluateObjectTyped(dev, (char *)name, nullptr, &out, ACPI_TYPE_PACKAGE);
+    unsigned mask = ACPI_SUCCESS(status) ? resources.decode((ACPI_OBJECT *)out.Pointer) : 0;
+    if (out.Pointer) AcpiOsFree(out.Pointer);
+    return mask;
+}
+
+static const char *resourceState(ACPI_HANDLE handle) {
+    if (!handle) return "unknown";
+    UINT64 state = integerValue(handle, "_STA");
+    return state == 1 ? "on" : state == 0 ? "off" : "unknown";
+}
+
+void AnathemaPlatform::inspectUsbResources(void *ec) {
+    int trace = 0;
+    if (!PE_parse_boot_argn("anusbtrace", &trace, sizeof(trace)) || trace != 1 ||
+        !ec || !p1Firmware() || usbNode("\\_SB.PC00.LPCB.EC") != ec) return;
+    AnUsbResources resources = {
+        usbNode("\\_SB.PC00.LPCB.EC.PUBS"), usbNode("\\_SB.PC00.D3C"),
+        usbNode("\\_SB.PC00.TBT0"), usbNode("\\_SB.PC00.TBT1")
+    };
+    // PUBS._STA reads an EC bit. Avoid the direct port fallback if _REG
+    // did not connect the region. D3C._STA only reports a firmware latch.
+    const char *hub = integerValue(nullptr, "\\H8DR") == 1 ? resourceState(resources.pubs) : "unknown";
+    setProperty("Anathema USB PUBS at EC attach", hub);
+    setProperty("Anathema USB D3C latch at EC attach", resourceState(resources.d3c));
+    static const char *const devices[] = {"XHCI", "TXHC", "TDM0", "TDM1", "TRP0", "TRP1", "TRP2", "TRP3"};
+    for (const char *name : devices) {
+        char path[32], key[48], value[48];
+        snprintf(path, sizeof(path), "\\_SB.PC00.%s", name);
+        snprintf(key, sizeof(key), "Anathema USB %s resources", name);
+        ACPI_HANDLE dev = nullptr;
+        ACPI_STATUS found = AcpiGetHandle(nullptr, path, &dev);
+        if (ACPI_FAILURE(found) || !dev) {
+            setProperty(key, found == AE_NOT_FOUND ? "absent" : "unknown");
+            continue;
+        }
+        ACPI_HANDLE pr3;
+        ACPI_STATUS status = AcpiGetHandle(dev, (char *)"_PR3", &pr3);
+        unsigned d0 = usbList(dev, "_PR0", resources);
+        if (status == AE_NOT_FOUND) snprintf(value, sizeof(value), "PR0 %u PR3 absent", d0);
+        else snprintf(value, sizeof(value), "PR0 %u PR3 %u", d0,
+                      ACPI_SUCCESS(status) ? usbList(dev, "_PR3", resources) : 0);
+        setProperty(key, value);
+    }
 }
 
 // ---- wake sources: the devices with a _PRW that can end S3 ----

@@ -185,6 +185,7 @@ class AnathemaPlatform : public IOACPIPlatformExpert {
 public:
     void startNVRAM(void);        // nvram.cpp
     void startSleep(void);        // sleep.cpp
+    void inspectUsbResources(void *ec);
     void sleepMachine(void);      // S3 and back, on the boot CPU
     AnathemaCPUInterruptController *cpuIC;
     AnathemaIOAPIC *ioapic;

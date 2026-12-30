@@ -42,6 +42,38 @@ int main() {
     p.Package.Elements = nullptr;
     assert(!anWakeRoute(&p, r) && !anWakeRoute(nullptr, r));
 
+    // Resource lists must retain every dependency or fail as a whole.
+    int ids[5]{};
+    AnUsbResources usb{ids, ids + 1, ids + 2, ids + 3};
+    assert(!usb.decode(nullptr) && !usb.decode(&p));
+    p.Package.Elements = a;
+    for (unsigned i = 0; i < 4; ++i) {
+        a[i].Type = ACPI_TYPE_LOCAL_REFERENCE;
+        a[i].Reference.ActualType = ACPI_TYPE_POWER;
+        a[i].Reference.Handle = ids + i;
+    }
+    p.Package.Count = 1;
+    assert(usb.decode(&p) == AnUsbResources::Pubs);
+    p.Package.Elements = a + 1;
+    assert(usb.decode(&p) == AnUsbResources::D3C);
+    p.Package.Count = 2;
+    assert(usb.decode(&p) == (AnUsbResources::D3C | AnUsbResources::Tbt0));
+    a[2].Reference.Handle = ids + 3;
+    assert(usb.decode(&p) == (AnUsbResources::D3C | AnUsbResources::Tbt1));
+    a[2].Reference.Handle = ids + 1;
+    assert(!usb.decode(&p));
+    a[2].Reference.Handle = ids + 4;
+    assert(!usb.decode(&p));
+    a[2].Reference.Handle = nullptr;
+    assert(!usb.decode(&p));
+    a[2].Reference.Handle = ids + 2;
+    a[2].Reference.ActualType = ACPI_TYPE_DEVICE;
+    assert(!usb.decode(&p));
+    a[2].Type = ACPI_TYPE_INTEGER;
+    assert(!usb.decode(&p));
+    p.Package.Count = 5;
+    assert(!usb.decode(&p));
+
     unsigned live = ACPI_EVENT_FLAG_HAS_HANDLER | ACPI_EVENT_FLAG_ENABLED | ACPI_EVENT_FLAG_ENABLE_SET;
     assert(anRuntimeGpe(true, live) && !anRuntimeGpe(false, live));
     assert(!anRuntimeGpe(true, live | ACPI_EVENT_FLAG_MASKED));
