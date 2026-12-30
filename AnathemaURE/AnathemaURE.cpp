@@ -34,6 +34,8 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
 #include "ure_hw.h"
+#include "ure_power.h"
+#include <IOKit/IOInterruptEventSource.h>
 
 #define LOG(fmt, ...) IOLog("AnathemaURE: " fmt "\n", ##__VA_ARGS__)
 
@@ -66,6 +68,8 @@ public:
     void free() override;
     bool willTerminate(IOService *provider, IOOptionBits options) override;
 
+    IOReturn registerWithPolicyMaker(IOService *) override;
+    IOReturn setPowerState(unsigned long, IOService *) override;
     bool createWorkLoop() override;
     IOWorkLoop *getWorkLoop() const override;
     IOOutputQueue *createOutputQueue() override;
@@ -94,6 +98,12 @@ private:
 
     IOWorkLoop *workLoop;
     IOTimerEventSource *timer;
+    IOInterruptEventSource *refill;
+    UrePower power;
+    static void serviceRx(OSObject *, IOInterruptEventSource *, int);
+    static IOReturn transition(OSObject *, void *, void *, void *, void *);
+    void publishPower();
+    bool quiesce();
     IOEthernetInterface *netif;
     IOOutputQueue *queue;
     IONetworkStats *stats;
@@ -142,7 +152,7 @@ private:
     void ifmediaInit();     /* ure_ifmedia_init: program MAC, aggregation, enable TX/RX */
     void disableTeredo();
     void resetBmu();
-    void chipReset();
+    bool chipReset();
     void setRxFilter();     /* ure_iff */
     void setupPhy();
     void checkLink();
@@ -150,8 +160,8 @@ private:
 
     bool allocSlot(UsbSlot &s, size_t bytes, IOUSBHostCompletionAction action);
     void freeSlot(UsbSlot &s);
-    void armRx(UsbSlot *s);
-    void abortPipes();
+    bool armRx(UsbSlot *s);
+    bool abortPipes();
     void parseRx(const uint8_t *buf, uint32_t len);
 
     static void rxDone(void *owner, void *param, IOReturn status, uint32_t bytes);
@@ -174,6 +184,7 @@ IOReturn AnathemaURE::ctl(bool write, uint16_t val, uint16_t index, void *buf, u
     req.wLength = len;
     uint32_t done = 0;
     IOReturn r = intf->deviceRequest(req, buf, done, kCtrlTimeoutMs);
+    if (!write && r == kIOReturnSuccess && done != len) r = kIOReturnUnderrun;
     if (r != kIOReturnSuccess && ctrlErrors++ < 20)
         LOG("vendor request %s reg 0x%04x index 0x%04x failed: 0x%x", write ? "write" : "read", val, index, r);
     return r;
@@ -238,8 +249,10 @@ bool AnathemaURE::readMac() {
 
 uint16_t AnathemaURE::phyStatus(uint16_t desired) {
     uint16_t reg = 0;
+    uint32_t before = ctrlErrors;
     for (int i = 0; i < 500; i++) {
         reg = ocpRead(URE_OCP_PHY_STATUS) & URE_PHY_STAT_MASK;
+        if (ctrlErrors != before) return 0;
         if (desired) { if (reg == desired) break; }
         else if (reg == URE_PHY_STAT_LAN_ON || reg == URE_PHY_STAT_PWRDN || reg == URE_PHY_STAT_EXT_INIT) break;
         IOSleep(20);
@@ -249,21 +262,24 @@ uint16_t AnathemaURE::phyStatus(uint16_t desired) {
 
 /* ure_rtl8153_init */
 bool AnathemaURE::chipPowerInit() {
+    uint32_t before = ctrlErrors;
     uint8_t u1u2[8];
     memset(u1u2, 0, sizeof(u1u2));
     ctl(true, URE_USB_TOLERANCE, URE_BYTE_EN_SIX_BYTES, u1u2, sizeof(u1u2));
 
     int i;
     for (i = 0; i < 500; i++) {
+        if (ctrlErrors != before) return false;
         if (read2(URE_PLA_BOOT_CTRL, URE_MCU_TYPE_PLA) & URE_AUTOLOAD_DONE) break;
         IOSleep(20);
     }
     if (i == 500) { LOG("timeout waiting for chip autoload"); return false; }
 
     phyStatus(0);
+    if (ctrlErrors != before) return false;
     if (chipVer & (URE_CHIP_VER_5C00 | URE_CHIP_VER_5C10 | URE_CHIP_VER_5C20))
         ocpWrite(URE_OCP_ADC_CFG, URE_CKADSEL_L | URE_ADC_EN | URE_EN_EMI_L);
-    phyStatus(URE_PHY_STAT_LAN_ON);
+    if (phyStatus(URE_PHY_STAT_LAN_ON) != URE_PHY_STAT_LAN_ON || ctrlErrors != before) return false;
 
     clrbit2(URE_USB_U2P3_CTRL, URE_MCU_TYPE_USB, URE_U2P3_ENABLE);
 
@@ -306,13 +322,16 @@ bool AnathemaURE::chipPowerInit() {
     return true;
 }
 
-void AnathemaURE::chipReset() {
+bool AnathemaURE::chipReset() {
+    uint32_t before = ctrlErrors;
     write1(URE_PLA_CR, URE_MCU_TYPE_PLA, URE_CR_RST);
     for (int i = 0; i < URE_TIMEOUT; i++) {
-        if (!(read1(URE_PLA_CR, URE_MCU_TYPE_PLA) & URE_CR_RST)) return;
+        if (ctrlErrors != before) return false;
+        if (!(read1(URE_PLA_CR, URE_MCU_TYPE_PLA) & URE_CR_RST)) return ctrlErrors == before;
         IODelay(100);
     }
     LOG("reset never completed");
+    return false;
 }
 
 void AnathemaURE::resetBmu() {
@@ -333,6 +352,7 @@ void AnathemaURE::disableTeredo() {
 
 /* ure_rtl8153_nic_reset (plain 8153 path) */
 bool AnathemaURE::nicReset() {
+    uint32_t before = ctrlErrors;
     uint8_t u1u2[8];
     memset(u1u2, 0, sizeof(u1u2));
     ctl(true, URE_USB_TOLERANCE, URE_BYTE_EN_SIX_BYTES, u1u2, sizeof(u1u2));
@@ -345,19 +365,21 @@ bool AnathemaURE::nicReset() {
     setbit2(URE_PLA_MISC_1, URE_MCU_TYPE_PLA, URE_RXDY_GATED_EN);
     disableTeredo();
     clrbit4(URE_PLA_RCR, URE_MCU_TYPE_PLA, URE_RCR_ACPT_ALL);
-    chipReset();
+    if (!chipReset()) return false;
     resetBmu();
     clrbit1(URE_PLA_OOB_CTRL, URE_MCU_TYPE_PLA, URE_NOW_IS_OOB);
     clrbit2(URE_PLA_SFF_STS_7, URE_MCU_TYPE_PLA, URE_MCU_BORW_EN);
 
     int i;
     for (i = 0; i < URE_TIMEOUT; i++) {
+        if (ctrlErrors != before) return false;
         if (read1(URE_PLA_OOB_CTRL, URE_MCU_TYPE_PLA) & URE_LINK_LIST_READY) break;
         IOSleep(1);
     }
     if (i == URE_TIMEOUT) { LOG("timeout waiting for OOB control (1)"); return false; }
     setbit2(URE_PLA_SFF_STS_7, URE_MCU_TYPE_PLA, URE_RE_INIT_LL);
     for (i = 0; i < URE_TIMEOUT; i++) {
+        if (ctrlErrors != before) return false;
         if (read1(URE_PLA_OOB_CTRL, URE_MCU_TYPE_PLA) & URE_LINK_LIST_READY) break;
         IOSleep(1);
     }
@@ -370,7 +392,7 @@ bool AnathemaURE::nicReset() {
     write1(URE_PLA_MTPS, URE_MCU_TYPE_PLA, URE_MTPS_JUMBO);
 
     setbit2(URE_PLA_TCR0, URE_MCU_TYPE_PLA, URE_TCR0_AUTO_FIFO);
-    chipReset();
+    if (!chipReset()) return false;
     write4(URE_PLA_RXFIFO_CTRL0, URE_MCU_TYPE_PLA, URE_RXFIFO_THR1_NORMAL);
     write2(URE_PLA_RXFIFO_CTRL1, URE_MCU_TYPE_PLA, URE_RXFIFO_THR2_NORMAL);
     write2(URE_PLA_RXFIFO_CTRL2, URE_MCU_TYPE_PLA, URE_RXFIFO_THR3_NORMAL);
@@ -412,6 +434,7 @@ void AnathemaURE::ifmediaInit() {
 
 /* ure_iff */
 void AnathemaURE::setRxFilter() {
+    if (!power.available()) return;
     uint32_t rxmode = read4(URE_PLA_RCR, URE_MCU_TYPE_PLA);
     rxmode &= ~URE_RCR_ACPT_ALL;
     rxmode |= URE_RCR_APM | URE_RCR_AB | URE_RCR_AM;
@@ -492,19 +515,39 @@ void AnathemaURE::freeSlot(UsbSlot &s) {
     s.va = NULL;
 }
 
-void AnathemaURE::armRx(UsbSlot *s) {
-    if (!enabled || !__sync_bool_compare_and_swap(&s->armed, 0, 1)) return;
+bool AnathemaURE::armRx(UsbSlot *s) {
+    if (!enabled || !__sync_bool_compare_and_swap(&s->armed, 0, 1)) return false;
     nRxArm++;
     IOReturn r = pipeIn->io(s->md, URE_8153_RX_BUFSZ, &s->done, 0);
     if (r != kIOReturnSuccess) {
         __sync_lock_release(&s->armed);
         if (rxErrors++ < 20) LOG("bulk-in io failed: 0x%x", r);
     }
+    return r == kIOReturnSuccess;
 }
 
-void AnathemaURE::abortPipes() {
-    if (pipeIn) pipeIn->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
-    if (pipeOut) pipeOut->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
+bool AnathemaURE::abortPipes() {
+    bool in = pipeIn && pipeIn->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted) == kIOReturnSuccess;
+    bool out = pipeOut && pipeOut->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted) == kIOReturnSuccess;
+    if (!txLock || !pipeIn || !pipeOut) return false; // partial start
+    unsigned armed = 0, count = 0;
+    for (UsbSlot &s : rx) armed += s.armed != 0;
+    IOSimpleLockLock(txLock);
+    for (UsbSlot *s = txFree; s && count <= kNumTx; s = s->next) ++count;
+    IOSimpleLockUnlock(txLock);
+    return power.drained(in, out, armed, count, kNumTx);
+}
+
+// Never enter the gate from a USB callback. A synchronous abort may already
+// hold it and wait for this callback. Only the gated side submits new I/O.
+void AnathemaURE::serviceRx(OSObject *owner, IOInterruptEventSource *, int) {
+    auto *me = (AnathemaURE *)owner;
+    if (!me->power.available() || me->isInactive()) return;
+    if (me->power.takeRestart()) {
+        if (me->enable(me->netif) != kIOReturnSuccess) LOG("interface restore failed");
+        return;
+    }
+    if (me->enabled) for (UsbSlot &s : me->rx) me->armRx(&s);
 }
 
 /* ure_decap: walk one aggregated bulk-in transfer. Every offset is checked against the transfer length. */
@@ -553,7 +596,7 @@ void AnathemaURE::rxDone(void *owner, void *param, IOReturn status, uint32_t byt
     __sync_lock_release(&s->armed);
     if (!me->enabled) return;
     if (status == kIOReturnSuccess) {
-        me->armRx(s);
+        me->refill->interruptOccurred(NULL, NULL, 0);
     } else if (status != kIOReturnAborted) {
         if (me->rxErrors++ < 20) LOG("bulk-in error 0x%x", status);
         if (me->stats) me->stats->inputErrors++;
@@ -727,6 +770,9 @@ bool AnathemaURE::start(IOService *provider) {
         setCurrentMedium(mediumAuto);
     }
 
+    refill = IOInterruptEventSource::interruptEventSource(this, serviceRx);
+    if (!refill || workLoop->addEventSource(refill) != kIOReturnSuccess) goto fail;
+    refill->enable();
     queue = getOutputQueue();
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
@@ -743,16 +789,16 @@ fail:
 }
 
 bool AnathemaURE::willTerminate(IOService *provider, IOOptionBits options) {
-    enabled = false;
-    abortPipes();
+    if (workLoop) workLoop->runAction(transition, this, NULL, this);
     return super::willTerminate(provider, options);
 }
 
 void AnathemaURE::stop(IOService *provider) {
+    if (workLoop) workLoop->runAction(transition, this, NULL, this);
     if (netif) { detachInterface(netif, true); netif->release(); netif = NULL; }
     enabled = false;
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
-    abortPipes();
+    if (refill) { workLoop->removeEventSource(refill); OSSafeReleaseNULL(refill); }
     OSSafeReleaseNULL(pipeIn);
     OSSafeReleaseNULL(pipeOut);
     if (intf && intfOpen) { intf->close(this); intfOpen = false; }
@@ -776,18 +822,75 @@ bool AnathemaURE::configureInterface(IONetworkInterface *interface) {
     return true;
 }
 
+void AnathemaURE::publishPower() {
+    setProperty("URE power downs", power.downs, 32);
+    setProperty("URE resumes", power.resumes, 32);
+    setProperty("URE restores", power.restores, 32);
+    setProperty("URE power errors", power.errors, 32);
+    setProperty("URE asleep", power.asleep);
+}
+
+IOReturn AnathemaURE::registerWithPolicyMaker(IOService *maker) {
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+    };
+    IOReturn result = maker->registerPowerDriver(this, states, 2);
+    setProperty("URE power registered", result == kIOReturnSuccess);
+    publishPower();
+    return result;
+}
+
+IOReturn AnathemaURE::transition(OSObject *owner, void *on, void *detach, void *, void *) {
+    auto *me = (AnathemaURE *)owner;
+    UrePower &pm = me->power;
+    if (detach) {
+        pm.detach();
+        me->enabled = false;
+        if (me->timer) me->timer->cancelTimeout();
+        me->abortPipes();
+    } else if (!on && pm.down(me->enabled)) {
+        bool ok = me->quiesce();
+        me->setProperty("URE last drain", ok);
+        if (!ok) LOG("USB drain failed");
+        me->publishPower();
+    } else if (on && pm.up()) {
+        me->publishPower();
+        if (pm.restart) me->refill->interruptOccurred(NULL, NULL, 0);
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn AnathemaURE::setPowerState(unsigned long state, IOService *) {
+    if (workLoop) workLoop->runAction(transition, this, state ? this : NULL);
+    return IOPMAckImplied;
+}
+
 /* ure_init */
 IOReturn AnathemaURE::enable(IONetworkInterface *) {
+    if (!power.available() || isInactive()) return kIOReturnOffline;
     if (enabled) return kIOReturnSuccess;
-    if (!nicReset()) return kIOReturnIOError;
-    ifmediaInit();
-    setRxFilter();
-
-    linkUp = false;
-    rxErrors = 0;
-    enabled = true;
-    for (UsbSlot &s : rx) armRx(&s);
-    setupPhy();
+    if (power.drainFailed && !abortPipes()) { publishPower(); return kIOReturnIOError; }
+    uint32_t before = ctrlErrors;
+    bool ok = (!power.needsInit || chipPowerInit()) && ctrlErrors == before && nicReset();
+    if (ok) {
+        ifmediaInit();
+        setRxFilter();
+        setupPhy();
+    }
+    if (ok && ctrlErrors == before) {
+        linkUp = false;
+        rxErrors = 0;
+        enabled = true;
+        for (UsbSlot &s : rx) {
+            if (armRx(&s)) continue;
+            quiesce();
+            break;
+        }
+    }
+    power.initialized(enabled);
+    publishPower();
+    if (!enabled) return kIOReturnIOError;
     queue->setCapacity(1024);
     queue->start();
     timer->setTimeoutMS(1000);
@@ -797,18 +900,27 @@ IOReturn AnathemaURE::enable(IONetworkInterface *) {
 
 /* ure_stop */
 IOReturn AnathemaURE::disable(IONetworkInterface *) {
+    power.disable();
     if (!enabled) return kIOReturnSuccess;
+    bool ok = quiesce();
+    publishPower();
+    return ok ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+bool AnathemaURE::quiesce() {
+    bool running = enabled;
     enabled = false;
+    if (!running) return !power.drainFailed || abortPipes();
     queue->stop();
     queue->flush();
     queue->setCapacity(0);
     timer->cancelTimeout();
-    abortPipes();
-    chipReset();
+    bool ok = abortPipes();
+    if (ok && !chipReset()) { ++power.errors; ok = false; }
     linkUp = false;
     txStalled = false;
     setLinkStatus(kIONetworkLinkValid);
-    return kIOReturnSuccess;
+    return ok;
 }
 
 IOReturn AnathemaURE::getHardwareAddress(IOEthernetAddress *addr) { *addr = macAddr; return kIOReturnSuccess; }
