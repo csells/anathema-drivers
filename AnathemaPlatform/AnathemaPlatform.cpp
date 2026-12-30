@@ -27,6 +27,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "acpi_power.h"
 #include "lid.h"
 #include "lps0.h"
+#include "standby.h"
 #include "poll_power.h"
 #include "storage_trace.h"
 
@@ -720,6 +721,13 @@ class AnathemaLowPower : public IOService {
         return supported;
     }
 
+    static bool rowsMatch(OSDictionary *targets) {
+        return LowPower::Standby::inventory(targets->getCount(), [targets](const char *path, const char *expected) {
+            auto *label = OSDynamicCast(OSString, targets->getObject(path));
+            return label && label->isEqualTo(expected);
+        });
+    }
+
     // The P1 describes a device as (descriptor, enabled, (0, (0xff,
     // minimum D-state [, function state]))). These are requirements, never
     // evidence that any of the devices has actually reached its target.
@@ -772,7 +780,8 @@ public:
         const uint8_t intel[] = {0xa0,0x40,0xeb,0xc4,0xd2,0x6c,0xe2,0x11,0xbc,0xfd,0x08,0x00,0x20,0x0c,0x9a,0x66};
         const uint8_t ms[] = {0x56,0x0d,0xe0,0x11,0x64,0xce,0xce,0x47,0x83,0x7b,0x1f,0x89,0x8f,0x9a,0xa4,0x61};
         uint64_t mask = functions(d, intel, 1, "Anathema LPS0 functions");
-        functions(d, ms, 0, "Anathema LPS0 MS functions");
+        uint64_t msMask = functions(d, ms, 0, "Anathema LPS0 MS functions");
+        bool profile = false;
 
         const OSData *table = d->getACPITableData("LPIT");
         LowPower::Counter counter;
@@ -785,6 +794,7 @@ public:
                 bool valid = constraints(OSDynamicCast(OSArray, result), targets);
                 if (valid) valid = setProperty("Anathema device targets", targets);
                 setProperty("Anathema targets valid", valid);
+                profile = valid && rowsMatch(targets) && LowPower::Standby::recognized(mask, msMask);
                 OSSafeReleaseNULL(targets);
                 OSSafeReleaseNULL(result);
             }
@@ -796,6 +806,8 @@ public:
             }
             if (counterMap) setProperty("Anathema LPIT Hz", counter.hz, 64);
         }
+        // Descriptor compatibility alone does not authorize any _DSM writes.
+        setProperty("Anathema standby profile matched", profile && counterMap);
         registerService();
         return true;
     }
