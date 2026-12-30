@@ -81,7 +81,13 @@ static inline int dw_transfer(DWBus *b, const uint8_t *w, size_t wn, uint8_t *r,
         }
         while (got < rn && dw_r(b, DW_RXFLR)) { r[got++] = (uint8_t)dw_r(b, DW_DATA_CMD); moved = 1; }
         if (dw_r(b, DW_TX_ABRT_SOURCE)) { (void)dw_r(b, DW_CLR_INTR); return 0; }    /* no acknowledge etc */
-        if (sent == total && got == rn && !(dw_r(b, DW_STATUS) & 1)) return 1;
+        // A posted write can be in the FIFO before ACTIVITY rises. In
+        // particular, do not disable the bus with SET_POWER still queued.
+        if (sent == total && got == rn && !dw_r(b, DW_TXFLR) && !(dw_r(b, DW_STATUS) & 1)) {
+            if (!dw_r(b, DW_TX_ABRT_SOURCE)) return 1;
+            (void)dw_r(b, DW_CLR_INTR);
+            return 0;
+        }
         if (moved) idle = 0;
         else { idle++; b->delay(b->ctx, 25); }
     }

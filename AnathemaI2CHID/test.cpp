@@ -1,5 +1,5 @@
 // host test for i2chid.h against a fake DesignWare controller: clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
-#include "i2chid.h"
+#include "bus_power.h"
 #include "../shared/input_watch.h"
 #include <assert.h>
 #include <stdio.h>
@@ -13,15 +13,17 @@ struct Fake {
     std::deque<uint8_t> rx;
     uint8_t next = 0;
     int nak = 0;
+    bool absent = false, stuck = false, queued = false;
 };
 static uint32_t rd(void *c, uint32_t r) {
     Fake *f = (Fake *)c;
     switch (r) {
-    case DW_COMP_TYPE: return DW_MAGIC;
+    case DW_COMP_TYPE: return f->absent ? ~0u : DW_MAGIC;
     case DW_COMP_PARAM: return 7u << 16 | 7u << 8;          // 8 deep fifos
-    case DW_ENABLE_STATUS: return f->reg[DW_ENABLE / 4];
+    case DW_ENABLE_STATUS: return f->stuck ? 1 : f->reg[DW_ENABLE / 4];
     case DW_RXFLR: return (uint32_t)f->rx.size();
-    case DW_TXFLR: case DW_STATUS: return 0;
+    case DW_TXFLR: return f->queued && !f->commands.empty();
+    case DW_STATUS: return 0;
     case DW_DATA_CMD: { assert(!f->rx.empty()); uint8_t v = f->rx.front(); f->rx.pop_front(); return v; }
     case DW_TX_ABRT_SOURCE: return (uint32_t)f->nak;
     default: return f->reg[r / 4];
@@ -166,7 +168,55 @@ static void checkRest() {
     assert(!input_read(&r, nullptr, report, 4, kInputClock, 8000) && r.dropped == 1);
 }
 
+static void checkPower() {
+    Fake f;
+    DWBus bus = {rd, wr, dl, &f};
+    HidBusPower pm{};
+    assert(!pm.accessible(0xffff, false, 0));
+    assert(!pm.accessible(4, true, 0));
+    assert(!pm.accessible(6, true, 3));
+    assert(!pm.accessible(6, true, 0xffff));
+    assert(pm.accessible(6, true, 0x8100) && pm.accessible(2, false, 0));
+    unsigned sleeps = 0, restores = 0;
+    auto sleep = [&]() {
+        ++sleeps;
+        assert(pm.blocked);
+        return HidBusPower::command(&bus, 0x2c, 0x312, 1, 8);
+    };
+    auto restore = [&]() {
+        ++restores;
+        assert(pm.blocked);
+        return HidBusPower::command(&bus, 0x2c, 0x312, 0, 8);
+    };
+    uint8_t data = 17;
+    assert(!pm.resume(&bus, restore));
+    assert(pm.pause(&bus, sleep) && !pm.pause(&bus, sleep));
+    assert(f.commands == std::vector<uint32_t>({0x12, 3, 1, 8 | DW_CMD_STOP}));
+    assert(!pm.transfer(&bus, 0x2c, &data, 1, nullptr, 0));
+    assert(!f.reg[DW_ENABLE / 4] && f.commands.size() == 4 && sleeps == 1);
+    f.absent = true;
+    assert(!pm.resume(&bus, restore) && !restores && pm.blocked);
+    f.absent = false;
+    f.nak = 1;
+    assert(!pm.resume(&bus, restore) && pm.blocked && !pm.resumes);
+    f.nak = 0;
+    assert(pm.resume(&bus, restore) && !pm.blocked && pm.resumes == 1);
+    assert(pm.transfer(&bus, 0x2c, &data, 1, nullptr, 0));
+    f.nak = 1;
+    assert(!pm.pause(&bus, sleep) && pm.blocked && !f.reg[DW_ENABLE / 4]);
+    f.nak = 0;
+    assert(pm.resume(&bus, restore));
+    f.queued = true;
+    assert(!pm.pause(&bus, sleep) && pm.blocked); // idle status but bytes still queued
+    f.queued = false;
+    assert(pm.resume(&bus, restore));
+    f.stuck = true;
+    assert(!pm.pause(&bus, [] { return true; }) && pm.blocked);
+    assert(pm.failures == 5 && pm.downs == 4 && pm.resumes == 3);
+}
+
 int main() {
+    checkPower();
     checkWake();
     checkRest();
     Fake f;

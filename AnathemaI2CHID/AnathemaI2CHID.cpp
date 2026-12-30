@@ -24,7 +24,7 @@
 #include <IOKit/hid/IOHIDDeviceKeys.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
-#include "i2chid.h"
+#include "bus_power.h"
 #include "apple_trackpad.h"
 #include "../shared/input_watch.h"
 
@@ -59,6 +59,7 @@ struct Controller {
     volatile uint8_t *base;
     IOLock *lock;
     DWTiming timing;
+    HidBusPower power;
 };
 static uint32_t mmioRead(void *c, uint32_t r) { return *(volatile uint32_t *)(((Controller *)c)->base + r); }
 static void mmioWrite(void *c, uint32_t r, uint32_t v) { *(volatile uint32_t *)(((Controller *)c)->base + r) = v; }
@@ -66,7 +67,7 @@ static void mmioDelay(void *, uint32_t us) { IODelay(us); }
 
 static bool transfer(Controller *c, uint8_t address, const uint8_t *w, size_t wn, uint8_t *r, size_t rn) {
     IOLockLock(c->lock);
-    bool ok = dw_init(&c->bus, address) && dw_transfer(&c->bus, w, wn, r, rn);
+    bool ok = c->power.transfer(&c->bus, address, w, wn, r, rn);
     IOLockUnlock(c->lock);
     return ok;
 }
@@ -193,30 +194,48 @@ public:
     OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(hid.product, 32); }
     OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x49320000u | address, 32); }
 
-    void command(uint8_t value, uint8_t opcode) {
-        uint8_t w[4] = {(uint8_t)hid.command_register, (uint8_t)(hid.command_register >> 8), value, opcode};
-        transfer(controller, address, w, 4, nullptr, 0);
+    // Caller holds the controller lock. During restore the controller is
+    // still closed to new feature requests from IOHIDFamily.
+    bool command(uint8_t value, uint8_t opcode) {
+        return HidBusPower::command(&controller->bus, address, hid.command_register, value, opcode);
     }
-    void startUp() {
-        command(0, 0x08);           // set power: on
-        command(0, 0x01);           // reset
+    bool startUp(bool restoring = false) {
+        bool powered = command(0, 0x08);
+        if (!powered && restoring) {
+            IOSleep(20); // A sleeping HID device can NAK the first access.
+            powered = command(0, 0x08);
+        }
+        bool reset = command(0, 0x01);
         repeat_reset(&repeat);
         IOSleep(100);
         uint8_t ack[2];
-        transfer(controller, address, nullptr, 0, ack, 2);
-        if (trackpad) {             // it is a mouse again, with nothing on it
-            trackpad->expire(true);
-            if (trackpad->on) fingers(this, true);
+        bool read = dw_init(&controller->bus, address) &&
+                    dw_transfer(&controller->bus, nullptr, 0, ack, 2);
+        if (restoring && powered && reset && (!read || le16(ack))) {
+            IOSleep(50);
+            read = dw_init(&controller->bus, address) &&
+                   dw_transfer(&controller->bus, nullptr, 0, ack, 2);
         }
+        return powered && reset && read && !le16(ack);
     }
-    static void fingers(void *device, bool on) {
-        AnathemaI2CDevice *d = (AnathemaI2CDevice *)device;
+    bool configureFingers(bool on) {
+        bool ok = true;
         for (unsigned i = 0; i < Touchpad::kSettings; i++) {
             uint8_t w[32];
-            const size_t n = touchpad_command(&d->trackpad->mt.pad, i, on, d->hid.command_register, d->hid.data_register, w, sizeof(w));
-            if (n && !transfer(d->controller, d->address, w, n, nullptr, 0))
-                IOLog("AnathemaI2CHID: %04x:%04x: did not take feature report %u\n", d->hid.vendor, d->hid.product, w[2] & 15);
+            const size_t n = touchpad_command(&trackpad->mt.pad, i, on, hid.command_register, hid.data_register, w, sizeof(w));
+            if (n && (!dw_init(&controller->bus, address) ||
+                      !dw_transfer(&controller->bus, w, n, nullptr, 0))) {
+                IOLog("AnathemaI2CHID: %04x:%04x: did not take feature report %u\n", hid.vendor, hid.product, w[2] & 15);
+                ok = false;
+            }
         }
+        return ok;
+    }
+    static void fingers(void *device, bool) {
+        auto *d = (AnathemaI2CDevice *)device;
+        IOLockLock(d->controller->lock);
+        if (!d->controller->power.blocked) d->configureFingers(d->trackpad->on);
+        IOLockUnlock(d->controller->lock);
     }
     /* beside the pad's own device, a trackpad for Apple's drivers, if it is a precision touchpad */
     void addTrackpad() {
@@ -291,13 +310,14 @@ class AnathemaI2CHID : public IOService {
     static void cfgWrite(void *d, int r, uint32_t v) { ((IOPCIDevice *)d)->configWrite32((UInt8)r, v); }
     static void cfgWait(void *, uint32_t us) { IOSleep(us / 1000); }
 
-    void enablePCI() {
+    bool enablePCI() {
         UInt8 pm = 0;
         if (pci->findPCICapability(kIOPCICapabilityIDPowerManagement, &pm) && lpss_wake(cfgRead, cfgWrite, cfgWait, pci, pm))
             IOLog("AnathemaI2CHID: %s was asleep (D3)\n", pci->getName());
         pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
         pci->setMemoryEnable(true);
         pci->setBusMasterEnable(true);
+        return HidBusPower::accessible(pci->configRead16(4), pm != 0, pm ? pci->configRead16(pm + 4) : 0);
     }
     // intel lpss private registers: take the function out of reset
     void leaveReset() {
@@ -322,7 +342,7 @@ class AnathemaI2CHID : public IOService {
      * too, so here on all four. */
     bool mapRegisters(IOService *provider) {
         if ((pci = OSDynamicCast(IOPCIDevice, provider))) {
-            enablePCI();
+            if (!enablePCI()) return false;
             map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
             if (!map) return false;
             c.lpss = map->getLength() >= 0x208;
@@ -413,7 +433,9 @@ class AnathemaI2CHID : public IOService {
             h->release();
             return;
         }
-        h->startUp();
+        IOLockLock(c.lock);
+        h->startUp(); // Some devices do not return a reset sentinel at boot.
+        IOLockUnlock(c.lock);
         if (!h->init()) { h->release(); return; }
         const char *failed = nullptr;
         // 27's IOHIDEventDriver matches this property, which IOHIDInterface takes from the device: without it nothing
@@ -705,6 +727,7 @@ public:
         OSSafeReleaseNULL(it);
         if (!count) return fail();
         report();
+        publishPower();
         timer->setTimeoutMS(kPollMs);
         static IOPMPowerState states[2] = {
             {kIOPMPowerStateVersion1, 0, 0, 0},
@@ -712,33 +735,93 @@ public:
         };
         PMinit();
         provider->joinPMtree(this);
-        registerPowerDriver(this, states, 2);
+        IOReturn registration = registerPowerDriver(this, states, 2);
+        setProperty("I2C HID power registered", registration == kIOReturnSuccess);
         makeUsable();
         registerService();
         return true;
     }
 
-    /* a system sleep takes the power of the controller and of what is on its bus */
     IOReturn setPowerState(unsigned long state, IOService *) override {
-        if (asleep == (state == 0)) return IOPMAckImplied;
-        if (!state) {
-            asleep = true;
-            for (int i = 0; i < count; i++) if (!devices[i]->polled) devices[i]->interrupt->disable();
-            timer->cancelTimeout();
-            return IOPMAckImplied;
+        loop->runAction(changePower, this, state ? this : nullptr);
+        return IOPMAckImplied;
+    }
+
+private:
+    void publishPower() {
+        setProperty("I2C HID paused", c.power.blocked);
+        setProperty("I2C HID power downs", c.power.downs, 32);
+        setProperty("I2C HID restores", c.power.resumes, 32);
+        setProperty("I2C HID power errors", c.power.failures, 32);
+    }
+    static IOReturn changePower(OSObject *owner, void *on, void *, void *, void *) {
+        auto *self = (AnathemaI2CHID *)owner;
+        if (self->asleep == !on) return kIOReturnSuccess;
+        if (on) self->wakeBus();
+        else self->pauseBus();
+        self->publishPower();
+        return kIOReturnSuccess;
+    }
+
+    void pauseBus() {
+        asleep = true;
+        timer->disable();
+        timer->cancelTimeout();
+        for (int i = 0; i < count; ++i) {
+            auto *d = devices[i];
+            if (!d->polled) d->interrupt->disable();
+            if (d->trackpad) {
+                d->trackpad->expire(true);
+                d->trackpad->assembler = {};
+            }
         }
+        // Acquiring the bus lock also drains a concurrent feature write.
+        IOLockLock(c.lock);
+        bool ok = c.power.pause(&c.bus, [&]() {
+            bool sleptAll = true;
+            for (int i = 0; i < count; ++i)
+                if (!devices[i]->command(1, 0x08)) sleptAll = false;
+            return sleptAll;
+        });
+        IOLockUnlock(c.lock);
+        if (!ok) IOLog("AnathemaI2CHID: %s: sleep command or bus disable failed\n", node->getName());
+    }
+
+    void wakeBus() {
         run(node, "_PS0");
-        if (pci) enablePCI();
+        if (pci && !enablePCI()) {
+            ++c.power.failures;
+            IOLog("AnathemaI2CHID: %s: controller unavailable after wake\n", node->getName());
+            return;
+        }
         leaveReset();
         for (int i = 0; i < count; i++) run(devices[i]->node, "_PS0");
         IOSleep(60);
-        for (int i = 0; i < count; i++) devices[i]->startUp();
+        IOLockLock(c.lock);
+        bool ok = c.power.resume(&c.bus, [&]() {
+            bool restored = true;
+            for (int i = 0; i < count; ++i) {
+                auto *d = devices[i];
+                if (!d->startUp(true)) { restored = false; continue; }
+                if (d->trackpad && d->trackpad->on && !d->configureFingers(true)) restored = false;
+            }
+            return restored;
+        });
+        IOLockUnlock(c.lock);
+        if (!ok) {
+            IOLog("AnathemaI2CHID: %s: restore failed, polling remains paused\n", node->getName());
+            return;
+        }
         asleep = false;
-        for (int i = 0; i < count; i++) if (!devices[i]->polled) devices[i]->interrupt->enable();
-        timer->setTimeoutMS(kPollMs);
-        IOLog("AnathemaI2CHID: wake: controller %s, %d device%s set up again\n",
-              mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC ? "back" : "NOT back", count, count == 1 ? "" : "s");
-        return IOPMAckImplied;
+        for (int i = 0; i < count; i++) {
+            auto *d = devices[i];
+            d->due = now + kPollMs;
+            d->watch.empty = d->watch.late = 0;
+            if (!d->polled) d->interrupt->enable();
+        }
+        timer->enable();
+        timer->setTimeoutMS(slept = kPollMs);
+        IOLog("AnathemaI2CHID: %s: restored %d devices\n", node->getName(), count);
     }
 };
 OSDefineMetaClassAndStructors(AnathemaI2CHID, IOService)
